@@ -4,7 +4,7 @@ import os
 import re
 import sys
 
-from alx import dbg, pause, IndexBuilder, get_timedelta_stamp
+from alx import dbg, IndexBuilder, get_timedelta_stamp
 import subprocess
 import datetime
 import argparse
