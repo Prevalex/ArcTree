@@ -69,14 +69,14 @@ D:\aLX
 ## Конфигурация архиваторов
 
 Команды, расширения, маски файлов и расшифровки кодов завершения находятся в
-[`archivers.json`](archivers.json). Размер тома задаётся один раз полем
+[`ArcTree.json`](ArcTree.json). Размер тома задаётся один раз полем
 `volume_size_bytes` и подставляется в аргументы вместо
 `{volume_size_bytes}`.
 
 Другой файл конфигурации можно передать через `--config`:
 
 ```text
-python ArcTree.py SOURCE DESTINATION --config D:\Config\my-archivers.json
+python ArcTree.py SOURCE DESTINATION --config D:\Config\ArcTree-work.json
 ```
 
 Каждая запись в `archivers` имеет поля:

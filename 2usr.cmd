@@ -8,5 +8,5 @@
 echo copy ArcTree.py 	 c:\USR\CMD\PYT\
 	 copy ArcTree.py 	 c:\USR\CMD\PYT\
 
-echo copy archivers.json c:\USR\CMD\PYT\
-	 copy archivers.json c:\USR\CMD\PYT\
+echo copy ArcTree.json c:\USR\CMD\PYT\
+	 copy ArcTree.json c:\USR\CMD\PYT\

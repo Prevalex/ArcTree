@@ -21,7 +21,7 @@ from typing import Any, TextIO
 
 DIVISION_SLASH = "\N{DIVISION SLASH}"
 DEFAULT_ARCHIVER = "rar"
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("archivers.json")
+DEFAULT_CONFIG_PATH = Path(__file__).with_name("ArcTree.json")
 IGNORED_FILE_NAMES = frozenset({"desktop.ini", "thumbs.db"})
 IGNORED_DIRECTORY_NAMES = frozenset({".tmp.drivedownload", ".tmp.driveupload"})
 
