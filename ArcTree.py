@@ -14,11 +14,10 @@ import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
-
 
 DIVISION_SLASH = "\N{DIVISION SLASH}"
 DEFAULT_ARCHIVER = "rar"
@@ -82,7 +81,7 @@ class ArchiverConfig:
                 f'archiver "{name}": "arguments" must be a list of strings'
             )
         if not isinstance(exit_codes_value, dict):
-            raise ValueError(f'archiver "{name}": "exit_codes" must be an object')
+            raise TypeError(f'archiver "{name}": "exit_codes" must be an object')
 
         try:
             arguments = tuple(
@@ -207,7 +206,7 @@ def load_archiver_configs(config_path: Path) -> dict[str, ArchiverConfig]:
             )
             for name, value in raw_archivers.items()
         }
-    except ValueError as error:
+    except (TypeError, ValueError) as error:
         raise ArcTreeError(
             f'Invalid configuration in "{config_path}": {error}',
             ExitCode.INVALID_ARGUMENTS,
@@ -238,12 +237,111 @@ def existing_directory(path: Path) -> Path:
     return resolved_path
 
 
+def load_source_paths(source_specification: str | Path) -> list[Path]:
+    """Resolve one source path or all paths from an ``@listfile`` argument."""
+
+    source_text = str(source_specification)
+    if not source_text.startswith("@"):
+        return [existing_directory(Path(source_text))]
+
+    list_name = source_text[1:]
+    if not list_name:
+        raise ArcTreeError(
+            'A source list must be specified after "@"',
+            ExitCode.INVALID_ARGUMENTS,
+        )
+
+    list_path = Path(list_name).expanduser()
+    try:
+        list_path = list_path.resolve(strict=True)
+    except FileNotFoundError as error:
+        raise ArcTreeError(
+            f'Source list file "{list_path}" not found',
+            ExitCode.PATH_NOT_FOUND,
+        ) from error
+    except OSError as error:
+        raise ArcTreeError(
+            f'Cannot resolve source list file "{list_path}": {error}',
+            ExitCode.PATH_NOT_FOUND,
+        ) from error
+
+    if not list_path.is_file():
+        raise ArcTreeError(
+            f'"{list_path}" is not a source list file',
+            ExitCode.INVALID_ARGUMENTS,
+        )
+
+    try:
+        lines = list_path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise ArcTreeError(
+            f'Cannot read source list file "{list_path}": {error}',
+            ExitCode.INVALID_ARGUMENTS,
+        ) from error
+
+    sources: list[Path] = []
+    seen_sources: set[Path] = set()
+    invalid_entries: list[str] = []
+    for line_number, line in enumerate(lines, start=1):
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+
+        entry_path = Path(entry).expanduser()
+        if not entry_path.is_absolute():
+            entry_path = list_path.parent / entry_path
+
+        try:
+            source = existing_directory(entry_path)
+        except ArcTreeError as error:
+            invalid_entries.append(f"line {line_number}: {error}")
+            continue
+
+        if source not in seen_sources:
+            sources.append(source)
+            seen_sources.add(source)
+
+    if invalid_entries:
+        details = "\n  ".join(invalid_entries)
+        raise ArcTreeError(
+            f'Invalid paths in source list "{list_path}":\n  {details}',
+            ExitCode.INVALID_ARGUMENTS,
+        )
+    if not sources:
+        raise ArcTreeError(
+            f'Source list "{list_path}" contains no folder paths',
+            ExitCode.INVALID_ARGUMENTS,
+        )
+    return sources
+
+
 def validate_source_and_destination(source: Path, destination: Path) -> None:
     """Prevent generated archives and the log from entering the source walk."""
 
     if destination == source or destination.is_relative_to(source):
         raise ArcTreeError(
             "The destination folder must be outside the source tree",
+            ExitCode.INVALID_ARGUMENTS,
+        )
+
+
+def validate_unique_source_namespaces(sources: Sequence[Path]) -> None:
+    """Reject source roots that would produce the same archive filenames."""
+
+    namespaces: dict[str, Path] = {}
+    conflicts: list[str] = []
+    for source in sources:
+        namespace = archive_name(source, source, use_slash=False).casefold()
+        previous_source = namespaces.get(namespace)
+        if previous_source is None:
+            namespaces[namespace] = source
+        else:
+            conflicts.append(f'"{previous_source}" and "{source}"')
+
+    if conflicts:
+        details = "; ".join(conflicts)
+        raise ArcTreeError(
+            "Source folders would create colliding archive names: " + details,
             ExitCode.INVALID_ARGUMENTS,
         )
 
@@ -279,7 +377,13 @@ def resolve_executable(executable: str) -> Path:
 
 def timestamp(*, for_filename: bool = False) -> str:
     format_string = "%Y-%m-%d_%H-%M-%S" if for_filename else "%Y-%m-%d %H:%M:%S"
-    return datetime.now().strftime(format_string)
+    return local_now().strftime(format_string)
+
+
+def local_now() -> datetime:
+    """Return an aware datetime in the operating system's local timezone."""
+
+    return datetime.now(tz=UTC).astimezone()
 
 
 def duration_stamp(duration: timedelta) -> str:
@@ -498,7 +602,7 @@ def run_backup(
     highest_return_code = 0
     archiver_was_run = False
     nothing_to_do_seen = False
-    tree_started_at = datetime.now()
+    tree_started_at = local_now()
 
     with log_path.open("w", encoding="utf-8", newline="\n") as log_handle:
         log = BackupLog(log_handle)
@@ -538,11 +642,11 @@ def run_backup(
             )
 
             command = command_for_job(executable, archiver, job)
-            archive_started_at = datetime.now()
+            archive_started_at = local_now()
             try:
                 result = subprocess.run(command, cwd=source_parent, check=False)
             except OSError as error:
-                elapsed = duration_stamp(datetime.now() - archive_started_at)
+                elapsed = duration_stamp(local_now() - archive_started_at)
                 log.write(
                     f"[:!{ExitCode.ARCHIVER_LAUNCH_FAILED}] {timestamp()} <{elapsed}> "
                     f'Failed to launch {archiver.executable}: "{error}"'
@@ -555,7 +659,7 @@ def run_backup(
 
             archiver_was_run = True
             return_code = result.returncode
-            elapsed = duration_stamp(datetime.now() - archive_started_at)
+            elapsed = duration_stamp(local_now() - archive_started_at)
             status_message, artifact_exists = archive_status(job.archive_path)
 
             if return_code == 0 and not artifact_exists:
@@ -584,7 +688,7 @@ def run_backup(
 
             log.write()
 
-        tree_elapsed = duration_stamp(datetime.now() - tree_started_at)
+        tree_elapsed = duration_stamp(local_now() - tree_started_at)
         if not archiver_was_run and highest_return_code == 0:
             highest_return_code = int(ExitCode.ARCHIVER_NOT_RUN)
             final_message = (
@@ -617,9 +721,8 @@ def create_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "source_path",
-        type=Path,
         metavar="sourcePath",
-        help="top folder of the source tree",
+        help='top folder of the source tree or "@listfile" with multiple folders',
     )
     parser.add_argument(
         "destination_path",
@@ -633,12 +736,24 @@ def create_argument_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ARCHIVER,
         help=f"archiver configuration name (default: {DEFAULT_ARCHIVER})",
     )
-    parser.add_argument(
+    name_style = parser.add_mutually_exclusive_group()
+    name_style.add_argument(
         "-s",
         "--slash",
+        dest="use_slash",
         action="store_true",
-        help=f'use "{DIVISION_SLASH}" as the path delimiter in archive filenames',
+        help=f'use "{DIVISION_SLASH}" as the path delimiter (default)',
     )
+    name_style.add_argument(
+        "-b",
+        "--square",
+        "--square-brackets",
+        "--square_brackets",
+        dest="use_slash",
+        action="store_false",
+        help="enclose every path component in square brackets",
+    )
+    parser.set_defaults(use_slash=True)
     parser.add_argument(
         "--config",
         type=Path,
@@ -661,20 +776,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ExitCode.INVALID_ARGUMENTS,
             )
 
-        source = existing_directory(arguments.source_path)
         destination = existing_directory(arguments.destination_path)
-        validate_source_and_destination(source, destination)
+        sources = load_source_paths(arguments.source_path)
+        for source in sources:
+            validate_source_and_destination(source, destination)
+        validate_unique_source_namespaces(sources)
+
         archiver = archivers[arguments.archiver]
         executable = resolve_executable(archiver.executable)
         invocation = [sys.argv[0], *(argv if argv is not None else sys.argv[1:])]
-        return run_backup(
-            source,
-            destination,
-            archiver,
-            executable,
-            use_slash=arguments.slash,
-            invocation=invocation,
-        )
+        highest_return_code = 0
+        for source_number, source in enumerate(sources, start=1):
+            if len(sources) > 1:
+                print(
+                    f"\n=== Source {source_number}/{len(sources)}: {source} ===\n",
+                    flush=True,
+                )
+            return_code = run_backup(
+                source,
+                destination,
+                archiver,
+                executable,
+                use_slash=arguments.use_slash,
+                invocation=invocation,
+            )
+            highest_return_code = max(highest_return_code, return_code)
+        return highest_return_code
     except ArcTreeError as error:
         parser.exit(int(error.return_code), f"{parser.prog}: Error: {error}\n")
 
