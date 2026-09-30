@@ -8,7 +8,9 @@ so the original directory structure can be restored.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +24,162 @@ from typing import Any, TextIO
 DIVISION_SLASH = "\N{DIVISION SLASH}"
 DEFAULT_ARCHIVER = "rar"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("ArcTree.json")
+# Built-in defaults; external JSON files replace this configuration in full.
+DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
+ 'archivers': {'zip': {'executable': 'PkZipC',
+                       'extension': 'zip',
+                       'arguments': ['-add=update',
+                                     '-span={volume_size_bytes}',
+                                     '-max',
+                                     '-deflate64',
+                                     '-silent=progress,banner',
+                                     '-UTF8',
+                                     '-path=current'],
+                       'file_mask': '*.*',
+                       'nothing_to_do_code': 8,
+                       'exit_codes': {'1': 'PkZipC finished with Warnings.',
+                                      '2': 'Ambiguous option or command specified.',
+                                      '3': 'Ambiguous sub-option specified.',
+                                      '4': 'Unknown or illegal option.',
+                                      '5': 'Unknown or illegal sub-option.',
+                                      '6': 'No .ZIP file specified.',
+                                      '7': "Can't create file",
+                                      '8': 'Nothing to do!',
+                                      '9': 'No file(s) were processed.',
+                                      '10': 'No files specified for deletion.',
+                                      '11': 'Disk full.',
+                                      '12': "Can't find file.",
+                                      '13': "Can't open .ZIP file.",
+                                      '14': "Can't create archive.",
+                                      '15': 'Renaming temporary .ZIP file.',
+                                      '16': "Can't open for write access.",
+                                      '17': 'Error encrypting file data.',
+                                      '18': "Can't open list file.",
+                                      '19': 'Aborted file extract.',
+                                      '20': 'Aborted file compression.',
+                                      '21': "Can't modify a spanned or split .ZIP file",
+                                      '22': 'Cannot format removable media.',
+                                      '23': 'Suboption is too long',
+                                      '26': 'Device not ready.',
+                                      '27': '2.04g compatibility cannot be used with '
+                                            'the option',
+                                      '28': 'Share violation, file is in use by '
+                                            'another process',
+                                      '29': 'Missing sub-option',
+                                      '34': 'Invalid archive format',
+                                      '58': 'Invalid archive - method not supported.',
+                                      '65': 'Could not encode archive file.',
+                                      '71': "Can't open PKCS#7 file.",
+                                      '72': 'Smartcrypt wanted user input, but '
+                                            'silent=input or silent=all was specified',
+                                      '73': 'Warning configured as an error',
+                                      '75': 'Incorrect passphrase or certificate not '
+                                            'found, unable to open archive: <archive '
+                                            'name>',
+                                      '76': 'Cannot open alternate config file.',
+                                      '77': 'Archive can only support one file inside!',
+                                      '78': 'Unable to FTP archive file.',
+                                      '79': 'Unable to E-mail archive file.',
+                                      '80': 'Unable to run anti-virus',
+                                      '81': 'Possible virus detected',
+                                      '82': 'Too many recipients, recipient count '
+                                            'limited to 3275 certificates',
+                                      '83': 'Specified SFX cannot extract archive '
+                                            'created with the option.',
+                                      '84': 'Fatal policy error, contact your system '
+                                            'administrator',
+                                      '85': 'Unable to encrypt, no certificates passed '
+                                            '-strict check',
+                                      '86': 'Archive is not signed by a specified '
+                                            'verification certificate',
+                                      '87': 'Certificate not found.',
+                                      '88': 'Multiple certificates found.',
+                                      '89': 'Policy requires the ZIP archive to be '
+                                            'encrypted',
+                                      '90': 'Policy requires the ZIP archive and/or '
+                                            'files to be signed',
+                                      '91': 'Policy prohibits creation of non-ZIP '
+                                            'archives',
+                                      '92': 'Timeout error on file.',
+                                      '93': 'Timestamp failed',
+                                      '94': "Can't modify a timestamped .ZIP.",
+                                      '98': 'Encryption verification failed',
+                                      '99': 'AE-x encryption cannot be used with the '
+                                            'option -[name]',
+                                      '100': 'Insufficient memory',
+                                      '150': 'Error reading .ZIP file.',
+                                      '155': 'Too many files in archive',
+                                      '156': 'File is now too big for valid zip data.',
+                                      '157': 'This archive requires a product '
+                                             'compliant with ZIP APPNOTE version XX.X',
+                                      '158': 'Errors encountered reading archive',
+                                      '171': 'Unable to encrypt for the Smartkey',
+                                      '172': 'Unable to update Smartkey encrypted '
+                                             'archive.',
+                                      '173': 'Unable to create Smartkey',
+                                      '174': 'Unable to modify Smartkey',
+                                      '175': 'Unable to delete Smartkey',
+                                      '176': 'Policy conflict',
+                                      '200': 'FIPS 140 mode is enabled, but archive is '
+                                             'not encrypted with a FIPS-approved '
+                                             'algorithm',
+                                      '201': 'FIPS 140 mode is enabled, but encryption '
+                                             'requested is not a FIPS-approved '
+                                             'algorithm',
+                                      '202': 'FIPS 140 mode is enabled, but signature '
+                                             'hash requested is not a FIPS-approved '
+                                             'algorithm',
+                                      '203': 'FIPS 140 mode failed to initialize',
+                                      '204': 'The specified certificate does not meet '
+                                             'the minimum requirements for signing '
+                                             'when FIPS mode is enabled',
+                                      '205': 'The specified certificate does not meet '
+                                             'the minimum requirements for encrypting '
+                                             'when FIPS mode is enabled.',
+                                      '249': 'Unable to start agent: [text]',
+                                      '254': 'Your evaluation period for Smartcrypt '
+                                             'has expired. Please register to continue '
+                                             'using this product.',
+                                      '255': 'User pressed ctrl-c or control-break.'}},
+               'rar': {'executable': 'Rar',
+                       'extension': 'rar',
+                       'arguments': ['u', '-m5', '-v{volume_size_bytes}b'],
+                       'file_mask': '*.*',
+                       'nothing_to_do_code': 10,
+                       'exit_codes': {'1': 'Non fatal error(s) occurred.',
+                                      '2': 'A fatal error occurred.',
+                                      '3': 'Invalid checksum. Data is damaged.',
+                                      '4': "Attempt to modify an archive locked by 'k' "
+                                           'command.',
+                                      '5': 'Write error.',
+                                      '6': 'File open error.',
+                                      '7': 'Wrong command line option.',
+                                      '8': 'Not enough memory.',
+                                      '9': 'File create error',
+                                      '10': 'No files matching the specified mask and '
+                                            'options were found.',
+                                      '11': 'Wrong password.',
+                                      '12': 'Read error.',
+                                      '255': 'User stopped the process.'}},
+               '7z': {'executable': '7z',
+                      'extension': '7z',
+                      'arguments': ['u',
+                                    '-v{volume_size_bytes}b',
+                                    '-t7z',
+                                    '-r-',
+                                    '-mx9',
+                                    '-x!*\\',
+                                    '-scsUTF-8'],
+                      'file_mask': '*',
+                      'nothing_to_do_code': None,
+                      'exit_codes': {'1': 'Warning (Non fatal error(s)). For example, '
+                                          'one or more files were locked by some other '
+                                          'application, so they were not compressed.',
+                                     '2': 'Fatal error',
+                                     '7': 'Command line error',
+                                     '8': 'Not enough memory for operation',
+                                     '255': 'User stopped the process'}}}}
+
 IGNORED_FILE_NAMES = frozenset({"desktop.ini", "thumbs.db"})
 IGNORED_DIRECTORY_NAMES = frozenset({".tmp.drivedownload", ".tmp.driveupload"})
 
@@ -136,6 +294,7 @@ class ArchiveJob:
     directory: Path
     archive_path: Path
     file_spec: str
+    file_specs: tuple[str, ...] = ()
 
 
 class BackupLog:
@@ -151,16 +310,13 @@ class BackupLog:
 
 
 def load_archiver_configs(config_path: Path) -> dict[str, ArchiverConfig]:
-    """Load and validate archiver definitions from a JSON file."""
+    """Load an external JSON configuration, or built-in defaults if absent."""
 
     try:
         raw_config = json.loads(config_path.read_text(encoding="utf-8"))
-    except FileNotFoundError as error:
-        raise ArcTreeError(
-            f'Configuration file "{config_path}" not found',
-            ExitCode.PATH_NOT_FOUND,
-        ) from error
-    except (OSError, json.JSONDecodeError) as error:
+    except FileNotFoundError:
+        raw_config = DEFAULT_CONFIG
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ArcTreeError(
             f'Cannot read configuration file "{config_path}": {error}',
             ExitCode.INVALID_ARGUMENTS,
@@ -211,6 +367,81 @@ def load_archiver_configs(config_path: Path) -> dict[str, ArchiverConfig]:
             f'Invalid configuration in "{config_path}": {error}',
             ExitCode.INVALID_ARGUMENTS,
         ) from error
+
+
+def export_config(config_path: Path) -> None:
+    """Export built-in defaults without overwriting an existing file."""
+
+    try:
+        with config_path.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2) + "\n")
+    except OSError as error:
+        raise ArcTreeError(
+            f'Cannot export configuration to "{config_path}": {error}',
+            ExitCode.INVALID_ARGUMENTS,
+        ) from error
+
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoreRule:
+    pattern: re.Pattern[str]
+    directories_only: bool
+
+    def matches(self, relative_path: Path, *, is_directory: bool) -> bool:
+        return (is_directory or not self.directories_only) and bool(
+            self.pattern.fullmatch(relative_path.as_posix())
+        )
+
+
+def load_ignore_rules(path: Path, *, optional: bool = False) -> tuple[IgnoreRule, ...]:
+    """Read a root-relative subset of gitignore syntax from a UTF-8 file."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError as error:
+        if optional:
+            return ()
+        raise ArcTreeError(f'Ignore file "{path}" not found', ExitCode.PATH_NOT_FOUND) from error
+    except (OSError, UnicodeError) as error:
+        raise ArcTreeError(f'Cannot read ignore file "{path}": {error}', ExitCode.INVALID_ARGUMENTS) from error
+
+    rules = []
+    for number, line in enumerate(lines, 1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if text.startswith("!"):
+            raise ArcTreeError(
+                f'Ignore file "{path}", line {number}: ! re-inclusion is not supported',
+                ExitCode.INVALID_ARGUMENTS,
+            )
+        directories_only = text.endswith("/")
+        anchored = text.startswith("/")
+        text = text.removeprefix("/").removesuffix("/")
+        if not text:
+            continue
+        prefix = "" if anchored or "/" in text else "(?:.*/)?"
+        expression = []
+        index = 0
+        while index < len(text):
+            if text[index:index + 3] == "**/":
+                expression.append("(?:.*/)?")
+                index += 3
+            elif text[index:index + 2] == "**":
+                expression.append(".*")
+                index += 2
+            elif text[index] == "*":
+                expression.append("[^/]*")
+                index += 1
+            elif text[index] == "?":
+                expression.append("[^/]")
+                index += 1
+            else:
+                expression.append(re.escape(text[index]))
+                index += 1
+        rules.append(IgnoreRule(re.compile(prefix + "".join(expression), re.IGNORECASE), directories_only))
+    return tuple(rules)
+
 
 
 def existing_directory(path: Path) -> Path:
@@ -452,19 +683,46 @@ def iter_archive_jobs(
     archiver: ArchiverConfig,
     *,
     use_slash: bool,
+    ignore_rules: Sequence[IgnoreRule] = (),
 ) -> Iterable[tuple[ArchiveJob | None, str]]:
     """Yield an archive job or a skip marker for every directory in the tree."""
 
     source_parent = source.parent
     for directory, directory_names, file_names in source.walk():
+        for child in list(directory_names):
+            relative = (directory / child).relative_to(source)
+            if child.casefold() in IGNORED_DIRECTORY_NAMES or any(
+                rule.matches(relative, is_directory=True) for rule in ignore_rules
+            ):
+                directory_names.remove(child)
+                yield None, f'[:..] {timestamp()} "{directory / child}" (excluded directory)'
         directory_names.sort(key=str.casefold)
+        original_files = file_names
+        file_names = [
+            name for name in file_names
+            if not any(rule.matches((directory / name).relative_to(source), is_directory=False)
+                       for rule in ignore_rules)
+        ]
         file_names.sort(key=str.casefold)
+        if original_files and not file_names:
+            yield None, f'[:..] {timestamp()} "{directory}" (all files excluded)'
+            continue
 
         skip_marker = directory_skip_marker(directory, file_names)
         if skip_marker:
             yield None, f'{skip_marker} {timestamp()} "{directory}"'
             continue
 
+        selected_specs = tuple(
+            windows_file_spec(source_parent, directory, file_name)
+            for file_name in file_names
+            if archiver.file_mask in ("*", "*.*") or fnmatch.fnmatchcase(
+                file_name.casefold(), archiver.file_mask.casefold()
+            )
+        ) if len(file_names) != len(original_files) else ()
+        if len(file_names) != len(original_files) and not selected_specs:
+            yield None, f'[:..] {timestamp()} "{directory}" (no files matching mask)'
+            continue
         name = archive_name(source, directory, use_slash=use_slash)
         yield (
             ArchiveJob(
@@ -473,6 +731,7 @@ def iter_archive_jobs(
                 file_spec=windows_file_spec(
                     source_parent, directory, archiver.file_mask
                 ),
+                file_specs=selected_specs,
             ),
             "",
         )
@@ -576,7 +835,7 @@ def command_for_job(
         str(executable),
         *archiver.arguments,
         str(job.archive_path),
-        job.file_spec,
+        *(job.file_specs or (job.file_spec,)),
     ]
 
 
@@ -588,6 +847,7 @@ def run_backup(
     *,
     use_slash: bool,
     invocation: Sequence[str],
+    ignore_rules: Sequence[IgnoreRule] = (),
 ) -> int:
     """Run all archive jobs, write the journal, and return the highest error code."""
 
@@ -624,6 +884,7 @@ def run_backup(
             destination,
             archiver,
             use_slash=use_slash,
+            ignore_rules=ignore_rules,
         ):
             if job is None:
                 log.write(skip_message)
@@ -633,7 +894,7 @@ def run_backup(
                 archiver.executable,
                 *archiver.arguments,
                 str(job.archive_path),
-                job.file_spec,
+                *(job.file_specs or (job.file_spec,)),
             ]
             log.write(f'[:->] {timestamp()} "{job.directory}"')
             log.write(
@@ -718,14 +979,18 @@ def run_backup(
 def create_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Compress every folder in a tree into a separate archive",
+        epilog='Sources: use sourcePath or @listfile (UTF-8, one folder per line). '
+               'Example: python ArcTree.py @backup.lst D:\\Backup',
     )
     parser.add_argument(
         "source_path",
+        nargs="?",
         metavar="sourcePath",
         help='top folder of the source tree or "@listfile" with multiple folders',
     )
     parser.add_argument(
         "destination_path",
+        nargs="?",
         type=Path,
         metavar="destPath",
         help="existing destination folder for archives and the log",
@@ -758,7 +1023,21 @@ def create_argument_parser() -> argparse.ArgumentParser:
         "--config",
         type=Path,
         default=DEFAULT_CONFIG_PATH,
-        help=f"archiver configuration file (default: {DEFAULT_CONFIG_PATH})",
+        help=f"archiver configuration file; built-in defaults if absent (default: {DEFAULT_CONFIG_PATH})",
+    )
+    parser.add_argument(
+        "--export-config",
+        type=Path,
+        nargs="?",
+        const=DEFAULT_CONFIG_PATH,
+        metavar="FILE",
+        help="export built-in defaults and exit (default: ArcTree.json beside script)",
+    )
+    parser.add_argument(
+        "--exclude-from",
+        type=Path,
+        metavar="FILE",
+        help="additional UTF-8 ignore rules for every source; .arctreeignore in each source root is loaded automatically",
     )
     return parser
 
@@ -768,6 +1047,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
 
     try:
+        if arguments.export_config is not None:
+            export_config(arguments.export_config)
+            print(f'Configuration exported to "{arguments.export_config}"')
+            return 0
+        if arguments.source_path is None or arguments.destination_path is None:
+            parser.error("sourcePath and destPath are required unless --export-config is used")
         archivers = load_archiver_configs(arguments.config)
         if arguments.archiver not in archivers:
             available = ", ".join(sorted(archivers))
@@ -782,6 +1067,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_source_and_destination(source, destination)
         validate_unique_source_namespaces(sources)
 
+        common_rules = load_ignore_rules(arguments.exclude_from) if arguments.exclude_from else ()
+        source_rules = {
+            source: (*load_ignore_rules(source / ".arctreeignore", optional=True), *common_rules)
+            for source in sources
+        }
         archiver = archivers[arguments.archiver]
         executable = resolve_executable(archiver.executable)
         invocation = [sys.argv[0], *(argv if argv is not None else sys.argv[1:])]
@@ -799,6 +1089,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 executable,
                 use_slash=arguments.use_slash,
                 invocation=invocation,
+                ignore_rules=source_rules[source],
             )
             highest_return_code = max(highest_return_code, return_code)
         return highest_return_code

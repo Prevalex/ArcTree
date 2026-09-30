@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,130 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("-v4294963200b", archivers["rar"].arguments)
         self.assertIsNone(archivers["7z"].nothing_to_do_code)
         self.assertEqual("Nothing to do!", archivers["zip"].exit_codes[8])
+
+
+    def test_missing_config_uses_built_in_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archivers = ArcTree.load_archiver_configs(Path(directory) / "missing.json")
+        self.assertEqual({"zip", "rar", "7z"}, archivers.keys())
+        self.assertIn("-v4294963200b", archivers["rar"].arguments)
+
+    def test_external_config_replaces_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "custom.json"
+            config = json.loads(json.dumps(ArcTree.DEFAULT_CONFIG))
+            config["volume_size_bytes"] = 1234
+            config["archivers"] = {"rar": config["archivers"]["rar"]}
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            archivers = ArcTree.load_archiver_configs(config_path)
+        self.assertEqual({"rar"}, archivers.keys())
+        self.assertIn("-v1234b", archivers["rar"].arguments)
+
+    def test_invalid_existing_config_does_not_fall_back(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "invalid.json"
+            for content in ("{", "[]", "{}"):
+                with self.subTest(content=content):
+                    config_path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ArcTree.ArcTreeError):
+                        ArcTree.load_archiver_configs(config_path)
+
+    def test_export_defaults_without_archiving(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "export.json"
+            with patch("ArcTree.run_backup") as backup, redirect_stdout(StringIO()):
+                self.assertEqual(0, ArcTree.main(["--export-config", str(config_path)]))
+            backup.assert_not_called()
+            self.assertEqual(ArcTree.DEFAULT_CONFIG, json.loads(config_path.read_text(encoding="utf-8")))
+            self.assertEqual(
+                ArcTree.load_archiver_configs(config_path),
+                ArcTree.load_archiver_configs(Path(directory) / "missing.json"),
+            )
+
+    def test_export_default_path_and_preserve_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "ArcTree.json"
+            with patch("ArcTree.DEFAULT_CONFIG_PATH", config_path), redirect_stdout(StringIO()):
+                self.assertEqual(0, ArcTree.main(["--export-config"]))
+            config_path.write_text("custom content", encoding="utf-8")
+            with self.assertRaises(ArcTree.ArcTreeError):
+                ArcTree.export_config(config_path)
+            self.assertEqual("custom content", config_path.read_text(encoding="utf-8"))
+
+    def test_export_write_error_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ArcTree.ArcTreeError):
+                ArcTree.export_config(Path(directory) / "missing" / "config.json")
+
+
+class IgnoreTests(unittest.TestCase):
+    def test_patterns_are_relative_to_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ignore"
+            path.write_text("# comment\n\n*.tmp\n/cache/\n.git/\nbuild/**/x?.txt\n", encoding="utf-8")
+            rules = ArcTree.load_ignore_rules(path)
+        def matches(name, is_directory=False):
+            return any(rule.matches(Path(name), is_directory=is_directory) for rule in rules)
+        self.assertTrue(matches("nested/file.tmp"))
+        self.assertFalse(matches("file.tmp/keep.txt"))
+        self.assertTrue(matches("cache", True))
+        self.assertFalse(matches("nested/cache", True))
+        self.assertFalse(matches("cache"))
+        self.assertTrue(matches("nested/.git", True))
+        self.assertTrue(matches("build/x1.txt"))
+        self.assertTrue(matches("build/a/b/x2.txt"))
+        self.assertFalse(matches("other/build/x1.txt"))
+
+    def test_pruning_and_command_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Source"
+            (source / "cache" / "nested").mkdir(parents=True)
+            (source / "empty").mkdir()
+            (source / "keep.txt").write_text("keep", encoding="utf-8")
+            (source / "omit.tmp").touch()
+            (source / "empty" / "omit.tmp").touch()
+            (source / "cache" / "nested" / "hidden.txt").touch()
+            ignore = source / ".arctreeignore"
+            ignore.write_text("cache/\n*.tmp\n.arctreeignore\n", encoding="utf-8")
+            archiver = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"]
+            entries = list(ArcTree.iter_archive_jobs(source, Path(directory), archiver,
+                use_slash=True, ignore_rules=ArcTree.load_ignore_rules(ignore)))
+            jobs = [job for job, _ in entries if job is not None]
+            self.assertEqual(1, len(jobs))
+            command = ArcTree.command_for_job(Path("rar"), archiver, jobs[0])
+            self.assertEqual(".\\Source\\keep.txt", command[-1])
+            self.assertFalse(any("omit.tmp" in argument for argument in command))
+            self.assertTrue(any("all files excluded" in message for _, message in entries))
+            self.assertFalse(any("nested" in message for _, message in entries))
+
+    def test_missing_and_unsupported_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ignore"
+            self.assertEqual((), ArcTree.load_ignore_rules(path, optional=True))
+            with self.assertRaises(ArcTree.ArcTreeError):
+                ArcTree.load_ignore_rules(path)
+            path.write_text("!keep.txt", encoding="utf-8")
+            with self.assertRaises(ArcTree.ArcTreeError):
+                ArcTree.load_ignore_rules(path)
+
+    def test_main_combines_local_and_common_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Source"
+            destination = root / "Backup"
+            source.mkdir()
+            destination.mkdir()
+            (source / ".arctreeignore").write_text("*.tmp", encoding="utf-8")
+            common = root / "common.ignore"
+            common.write_text("cache/", encoding="utf-8")
+            with patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_backup", return_value=0) as backup:
+                self.assertEqual(0, ArcTree.main([str(source), str(destination), "--exclude-from", str(common)]))
+            self.assertEqual(2, len(backup.call_args.kwargs["ignore_rules"]))
+
+    def test_help_describes_source_lists(self) -> None:
+        help_text = ArcTree.create_argument_parser().format_help()
+        self.assertIn("@listfile", help_text)
+        self.assertIn("@backup.lst", help_text)
 
 
 class ArgumentParserTests(unittest.TestCase):
