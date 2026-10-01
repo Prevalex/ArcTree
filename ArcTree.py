@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
+import os
+import tempfile
 import json
 import re
 import shutil
+import stat as stat_module
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from pathlib import Path, PureWindowsPath
@@ -194,6 +198,8 @@ class ExitCode(IntEnum):
     ARCHIVER_NOT_RUN = 105
     ARCHIVE_NOT_CREATED = 106
     ARCHIVER_LAUNCH_FAILED = 107
+    BACKUP_STATE_ERROR = 108
+    SOURCE_CHANGED = 109
 
 
 class ArcTreeError(Exception):
@@ -677,6 +683,12 @@ def windows_file_spec(source_parent: Path, directory: Path, file_mask: str) -> s
     return f".\\{relative_spec}"
 
 
+def raise_walk_error(error: OSError) -> None:
+    """Never mistake an unreadable subtree for deleted source data."""
+    raise error
+
+
+
 def iter_archive_jobs(
     source: Path,
     destination: Path,
@@ -688,7 +700,7 @@ def iter_archive_jobs(
     """Yield an archive job or a skip marker for every directory in the tree."""
 
     source_parent = source.parent
-    for directory, directory_names, file_names in source.walk():
+    for directory, directory_names, file_names in source.walk(on_error=raise_walk_error):
         for child in list(directory_names):
             relative = (directory / child).relative_to(source)
             if child.casefold() in IGNORED_DIRECTORY_NAMES or any(
@@ -754,10 +766,13 @@ def find_archive_artifacts(archive_path: Path) -> list[Path]:
             candidate_name.startswith(f"{expected_name}.")
             and candidate_name.removeprefix(f"{expected_name}.").isdigit()
         )
-        is_rar_part = candidate_name.startswith(
-            f"{stem}.part"
-        ) and candidate_name.endswith(suffix)
-        if is_exact or is_numbered_extension or is_rar_part:
+        is_rar_part = suffix == ".rar" and bool(re.fullmatch(
+            re.escape(stem) + r"\.part\d+\.rar", candidate_name
+        ))
+        is_zip_part = suffix == ".zip" and bool(re.fullmatch(
+            re.escape(stem) + r"\.z\d+", candidate_name
+        ))
+        if is_exact or is_numbered_extension or is_rar_part or is_zip_part:
             artifacts.append(candidate)
 
     return sorted(artifacts, key=lambda item: item.name.casefold())
@@ -976,6 +991,242 @@ def run_backup(
     return highest_return_code
 
 
+def file_snapshot(job: ArchiveJob, archiver: ArchiverConfig,
+                  rules: Sequence[IgnoreRule], source: Path, *, hashes: bool) -> dict:
+    """Capture precisely the immediate files selected for this directory."""
+    files = {}
+    for path in sorted(job.directory.iterdir(), key=lambda item: item.name.casefold()):
+        stat = path.stat()
+        if not stat_module.S_ISREG(stat.st_mode):
+            continue
+        if any(rule.matches(path.relative_to(source), is_directory=False) for rule in rules):
+            continue
+        if archiver.file_mask not in ("*", "*.*") and not fnmatch.fnmatchcase(
+            path.name.casefold(), archiver.file_mask.casefold()
+        ):
+            continue
+        value = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+        if hashes:
+            with path.open("rb") as handle:
+                value["sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
+            after = path.stat()
+            if (stat.st_size, stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise OSError(f'Source changed while hashing: "{path}"')
+        files[path.name] = value
+    return files
+
+
+def artifact_snapshot(archive_path: Path) -> dict:
+    return {path.name: {"size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
+            for path in find_archive_artifacts(archive_path)}
+
+
+def save_backup_state(path: Path, state: dict) -> None:
+    """Replace the state atomically, flushing the new contents before promotion."""
+    descriptor, temporary = tempfile.mkstemp(prefix=".arctree-state-", dir=path.parent)
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def load_backup_state(path: Path) -> dict:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"version": 1, "sources": {}}
+    if not isinstance(state, dict) or state.get("version") != 1 or not isinstance(state.get("sources"), dict):
+        raise ValueError("Unsupported or invalid backup state")
+    for scope in state["sources"].values():
+        if not isinstance(scope, dict):
+            raise ValueError("Invalid source state")
+        for entry in scope.values():
+            if not isinstance(entry, dict) or not isinstance(entry.get("archive"), str):
+                raise ValueError("Invalid archive state")
+            if not isinstance(entry.get("files", {}), dict) or not isinstance(entry.get("artifacts", {}), dict):
+                raise ValueError("Invalid file or artifact state")
+            for value in entry.get("files", {}).values():
+                if not isinstance(value, dict) or not isinstance(value.get("size"), int) or not isinstance(value.get("mtime_ns"), int):
+                    raise ValueError("Invalid file metadata in backup state")
+            name = entry["archive"]
+            if name in ("", ".", "..") or Path(name).name != name or "/" in name or "\\" in name or ":" in name:
+                raise ValueError("Unsafe archive filename in backup state")
+    return state
+
+
+def promote_archive(staged: Path, target: Path, rollback: Path) -> None:
+    """Replace all volumes, rolling back on an ordinary filesystem failure."""
+    moved_old = []
+    moved_new = []
+    try:
+        for old in find_archive_artifacts(target):
+            saved = rollback / old.name
+            old.replace(saved)
+            moved_old.append((saved, old))
+        for new in find_archive_artifacts(staged):
+            final = target.parent / new.name
+            new.replace(final)
+            moved_new.append(final)
+    except OSError:
+        for new in moved_new:
+            new.unlink(missing_ok=True)
+        for saved, old in moved_old:
+            saved.replace(old)
+        raise
+
+
+def run_incremental_backup(
+    source: Path, destination: Path, archiver: ArchiverConfig, executable: Path, *,
+    use_slash: bool, invocation: Sequence[str], ignore_rules: Sequence[IgnoreRule] = (),
+    rebuild: bool = False, verify_content: bool = False,
+) -> int:
+    """Checkpoint successful folders and publish archives only after source verification."""
+    state_path = destination / ".arctree-state.json"
+    lock_path = destination / ".arctree-state.lock"
+    try:
+        lock = lock_path.open("x", encoding="utf-8")
+    except OSError as error:
+        raise ArcTreeError(f'Cannot lock backup destination "{destination}": {error}', ExitCode.BACKUP_STATE_ERROR) from error
+    try:
+        with lock:
+            lock.write(f"pid={os.getpid()}\n")
+            lock.flush()
+            state = load_backup_state(state_path)
+            # Scopes keep different archivers and naming styles independent.
+            key = json.dumps([os.path.normcase(str(source)), archiver.name, use_slash], ensure_ascii=False)
+            entries = state["sources"].setdefault(key, {})
+            settings = asdict(archiver)
+            settings["executable_path"] = str(executable)
+            settings["executable_mtime_ns"] = executable.stat().st_mtime_ns
+            settings["hashes"] = verify_content
+            fingerprint = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+            log_path = destination / f"{source.name or drive_sign(source)}_{timestamp(for_filename=True)}_IncrementalTree.Log"
+            highest = 0
+            with log_path.open("w", encoding="utf-8") as handle:
+                log = BackupLog(handle)
+                log.write(f"[:>>] {timestamp()} {subprocess.list2cmdline(list(invocation))}")
+                # Exhaust the walk and inspect every selected file before permitting cleanup.
+                scanned = list(iter_archive_jobs(source, destination, archiver,
+                    use_slash=use_slash, ignore_rules=ignore_rules))
+                jobs = []
+                for job, message in scanned:
+                    if job is None:
+                        log.write(message)
+                    else:
+                        files = file_snapshot(job, archiver, ignore_rules, source, hashes=verify_content)
+                        if files:
+                            jobs.append((job, files))
+                owned_names = {entry["archive"].casefold() for entry in entries.values()}
+                requested_names = owned_names | {job.archive_path.name.casefold() for job, _ in jobs}
+                for other_key, other_entries in state["sources"].items():
+                    if other_key != key and requested_names.intersection(
+                        entry["archive"].casefold() for entry in other_entries.values()
+                    ):
+                        raise ValueError("Archive names collide with another incremental source or mode")
+                active = {job.directory.relative_to(source).as_posix() for job, _ in jobs}
+                for job, before in jobs:
+                    relative = job.directory.relative_to(source).as_posix()
+                    previous = entries.get(relative, {})
+                    artifacts = artifact_snapshot(job.archive_path)
+                    same_settings = previous.get("settings") == fingerprint
+                    if (not rebuild and not previous.get("pending") and same_settings
+                        and previous.get("files") == before and artifacts
+                        and previous.get("artifacts") == artifacts):
+                        log.write(f'[:==] {timestamp()} Unchanged: "{job.directory}"')
+                        continue
+                    old_files = previous.get("files", {})
+                    must_rebuild = (rebuild or previous.get("pending") or not same_settings
+                        or not artifacts or set(artifacts) != {job.archive_path.name}
+                        or previous.get("artifacts") != artifacts
+                        or bool(set(old_files) - set(before))
+                        or previous.get("archive") != job.archive_path.name
+                        or any(name in old_files and value != old_files[name]
+                               and (value["mtime_ns"] <= old_files[name]["mtime_ns"]
+                                    or value["size"] == old_files[name]["size"])
+                               for name, value in before.items()))
+                    # Persist pending before launching; interrupted updates must never be skipped.
+                    entries[relative] = {**previous, "archive": previous.get("archive", job.archive_path.name), "pending": True}
+                    save_backup_state(state_path, state)
+                    log.write(f'[:->] {timestamp()} {"Rebuild" if must_rebuild else "Update"}: "{job.directory}"')
+                    # Keep staging on failure, including rollback volumes, for recovery.
+                    staging = Path(tempfile.mkdtemp(prefix=".arctree-work-", dir=destination))
+                    rollback = staging / "previous"
+                    rollback.mkdir()
+                    staged_path = staging / job.archive_path.name
+                    try:
+                        if not must_rebuild:
+                            for artifact in find_archive_artifacts(job.archive_path):
+                                shutil.copy2(artifact, staging / artifact.name)
+                        staged_job = replace(job, archive_path=staged_path)
+                        command = command_for_job(executable, archiver, staged_job)
+                        log.write(f"[:=>] {subprocess.list2cmdline(command)}")
+                        result = subprocess.run(command, cwd=source.parent, check=False)
+                        if result.returncode != 0:
+                            log.write(f"[:!{result.returncode}] {archiver.error_message(result.returncode)}; previous archive retained")
+                            highest = max(highest, abs(result.returncode))
+                            shutil.rmtree(staging)
+                            continue
+                        if not find_archive_artifacts(staged_path):
+                            log.write(f"[:!106] No archive created: {staged_path}")
+                            highest = max(highest, int(ExitCode.ARCHIVE_NOT_CREATED))
+                            shutil.rmtree(staging)
+                            continue
+                        after = file_snapshot(job, archiver, ignore_rules, source, hashes=verify_content)
+                        if before != after:
+                            log.write(f'[:!109] Source changed during archiving: "{job.directory}"; previous archive retained')
+                            highest = max(highest, int(ExitCode.SOURCE_CHANGED))
+                            shutil.rmtree(staging)
+                            continue
+                        promote_archive(staged_path, job.archive_path, rollback)
+                        # An extension change leaves a different old archive to remove.
+                        if previous.get("archive") and previous["archive"] != job.archive_path.name:
+                            for old in find_archive_artifacts(destination / previous["archive"]):
+                                old.unlink()
+                        entries[relative] = {"archive": job.archive_path.name, "files": after,
+                            "settings": fingerprint, "artifacts": artifact_snapshot(job.archive_path)}
+                        save_backup_state(state_path, state)
+                        shutil.rmtree(staging)
+                        log.write(f'[:=0] {timestamp()} "{job.archive_path}"')
+                    except OSError as error:
+                        log.write(f'[:!108] {error}; recovery files: "{staging}"')
+                        highest = max(highest, int(ExitCode.BACKUP_STATE_ERROR))
+                # Only a successful source run can remove archives for vanished/empty/excluded folders.
+                if highest == 0:
+                    # Recheck the entire tree before deleting: an empty folder may have
+                    # received files, or an ignored directory may have become readable.
+                    final_jobs = []
+                    for final_job, _ in iter_archive_jobs(source, destination, archiver,
+                            use_slash=use_slash, ignore_rules=ignore_rules):
+                        if final_job is not None:
+                            files = file_snapshot(final_job, archiver, ignore_rules, source, hashes=verify_content)
+                            if files:
+                                final_jobs.append((final_job.directory, files))
+                    if final_jobs != [(job.directory, files) for job, files in jobs]:
+                        highest = int(ExitCode.SOURCE_CHANGED)
+                        log.write("[:!109] Source tree changed during backup; obsolete archives retained")
+                if highest == 0:
+                    for relative in list(entries):
+                        if relative not in active:
+                            old_path = destination / entries[relative]["archive"]
+                            for artifact in find_archive_artifacts(old_path):
+                                artifact.unlink()
+                            del entries[relative]
+                            save_backup_state(state_path, state)
+                            log.write(f'[:--] {timestamp()} Removed obsolete archive: "{old_path}"')
+                log.write(f'{"[!<<]" if highest else "[:<<]"} {timestamp()} Finished [RC={highest}]')
+            return highest
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise ArcTreeError(f'Incremental backup failed: {error}', ExitCode.BACKUP_STATE_ERROR) from error
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
 def create_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Compress every folder in a tree into a separate archive",
@@ -1039,6 +1290,12 @@ def create_argument_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="additional UTF-8 ignore rules for every source; .arctreeignore in each source root is loaded automatically",
     )
+    parser.add_argument("--incremental", action="store_true",
+                        help="skip unchanged folders using .arctree-state.json in destination")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="rebuild every archive safely; implies --incremental")
+    parser.add_argument("--verify-content", action="store_true",
+                        help="compare SHA-256 file hashes; implies --incremental and reads all files")
     return parser
 
 
@@ -1082,7 +1339,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"\n=== Source {source_number}/{len(sources)}: {source} ===\n",
                     flush=True,
                 )
-            return_code = run_backup(
+            backup_runner = run_incremental_backup if (arguments.incremental or arguments.rebuild or arguments.verify_content) else run_backup
+            extra_options = {"rebuild": arguments.rebuild, "verify_content": arguments.verify_content} if backup_runner is run_incremental_backup else {}
+            return_code = backup_runner(
                 source,
                 destination,
                 archiver,
@@ -1090,6 +1349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 use_slash=arguments.use_slash,
                 invocation=invocation,
                 ignore_rules=source_rules[source],
+                **extra_options,
             )
             highest_return_code = max(highest_return_code, return_code)
         return highest_return_code
