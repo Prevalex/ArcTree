@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import os
 import tempfile
+import time
 import json
 import re
 import shutil
@@ -1021,6 +1022,39 @@ def artifact_snapshot(archive_path: Path) -> dict:
             for path in find_archive_artifacts(archive_path)}
 
 
+def metadata_matches(previous: Mapping[str, Any], current: Mapping[str, Any], *, fft: bool) -> bool:
+    """Compare recorded metadata, allowing only FAT timestamp rounding when requested."""
+    if not fft:
+        return previous == current
+    if previous.keys() != current.keys():
+        return False
+    return all(
+        abs(previous[key] - value) < 2_000_000_000
+        if key == "mtime_ns" else previous[key] == value
+        for key, value in current.items()
+    )
+
+
+def snapshots_match(previous: dict | None, current: dict, *, fft: bool) -> bool:
+    if previous is None or previous.keys() != current.keys():
+        return False
+    return all(metadata_matches(previous[name], value, fft=fft)
+               for name, value in current.items())
+
+
+def replace_with_retry(source: Path, destination: Path) -> None:
+    """Allow transient Windows sharing/lock violations to clear before failing."""
+    delays = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            source.replace(destination)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in (32, 33) or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def save_backup_state(path: Path, state: dict) -> None:
     """Replace the state atomically, flushing the new contents before promotion."""
     descriptor, temporary = tempfile.mkstemp(prefix=".arctree-state-", dir=path.parent)
@@ -1031,7 +1065,7 @@ def save_backup_state(path: Path, state: dict) -> None:
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        temporary_path.replace(path)
+        replace_with_retry(temporary_path, path)
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -1067,24 +1101,24 @@ def promote_archive(staged: Path, target: Path, rollback: Path) -> None:
     try:
         for old in find_archive_artifacts(target):
             saved = rollback / old.name
-            old.replace(saved)
+            replace_with_retry(old, saved)
             moved_old.append((saved, old))
         for new in find_archive_artifacts(staged):
             final = target.parent / new.name
-            new.replace(final)
+            replace_with_retry(new, final)
             moved_new.append(final)
     except OSError:
         for new in moved_new:
             new.unlink(missing_ok=True)
         for saved, old in moved_old:
-            saved.replace(old)
+            replace_with_retry(saved, old)
         raise
 
 
 def run_incremental_backup(
     source: Path, destination: Path, archiver: ArchiverConfig, executable: Path, *,
     use_slash: bool, invocation: Sequence[str], ignore_rules: Sequence[IgnoreRule] = (),
-    rebuild: bool = False, verify_content: bool = False,
+    rebuild: bool = False, verify_content: bool = False, fft: bool = False,
 ) -> int:
     """Checkpoint successful folders and publish archives only after source verification."""
     state_path = destination / ".arctree-state.json"
@@ -1136,17 +1170,17 @@ def run_incremental_backup(
                     artifacts = artifact_snapshot(job.archive_path)
                     same_settings = previous.get("settings") == fingerprint
                     if (not rebuild and not previous.get("pending") and same_settings
-                        and previous.get("files") == before and artifacts
-                        and previous.get("artifacts") == artifacts):
+                        and snapshots_match(previous.get("files"), before, fft=fft) and artifacts
+                        and snapshots_match(previous.get("artifacts"), artifacts, fft=fft)):
                         log.write(f'[:==] {timestamp()} Unchanged: "{job.directory}"')
                         continue
                     old_files = previous.get("files", {})
                     must_rebuild = (rebuild or previous.get("pending") or not same_settings
                         or not artifacts or set(artifacts) != {job.archive_path.name}
-                        or previous.get("artifacts") != artifacts
+                        or not snapshots_match(previous.get("artifacts"), artifacts, fft=fft)
                         or bool(set(old_files) - set(before))
                         or previous.get("archive") != job.archive_path.name
-                        or any(name in old_files and value != old_files[name]
+                        or any(name in old_files and not metadata_matches(old_files[name], value, fft=fft)
                                and (value["mtime_ns"] <= old_files[name]["mtime_ns"]
                                     or value["size"] == old_files[name]["size"])
                                for name, value in before.items()))
@@ -1159,6 +1193,7 @@ def run_incremental_backup(
                     rollback = staging / "previous"
                     rollback.mkdir()
                     staged_path = staging / job.archive_path.name
+                    operation = "preparing the working archive"
                     try:
                         if not must_rebuild:
                             for artifact in find_archive_artifacts(job.archive_path):
@@ -1166,6 +1201,7 @@ def run_incremental_backup(
                         staged_job = replace(job, archive_path=staged_path)
                         command = command_for_job(executable, archiver, staged_job)
                         log.write(f"[:=>] {subprocess.list2cmdline(command)}")
+                        operation = "running the archiver"
                         result = subprocess.run(command, cwd=source.parent, check=False)
                         if result.returncode != 0:
                             log.write(f"[:!{result.returncode}] {archiver.error_message(result.returncode)}; previous archive retained")
@@ -1177,12 +1213,14 @@ def run_incremental_backup(
                             highest = max(highest, int(ExitCode.ARCHIVE_NOT_CREATED))
                             shutil.rmtree(staging)
                             continue
+                        operation = "checking source files after archiving"
                         after = file_snapshot(job, archiver, ignore_rules, source, hashes=verify_content)
                         if before != after:
                             log.write(f'[:!109] Source changed during archiving: "{job.directory}"; previous archive retained')
                             highest = max(highest, int(ExitCode.SOURCE_CHANGED))
                             shutil.rmtree(staging)
                             continue
+                        operation = "replacing the destination archive"
                         promote_archive(staged_path, job.archive_path, rollback)
                         # An extension change leaves a different old archive to remove.
                         if previous.get("archive") and previous["archive"] != job.archive_path.name:
@@ -1190,11 +1228,13 @@ def run_incremental_backup(
                                 old.unlink()
                         entries[relative] = {"archive": job.archive_path.name, "files": after,
                             "settings": fingerprint, "artifacts": artifact_snapshot(job.archive_path)}
+                        operation = "saving state after archive replacement"
                         save_backup_state(state_path, state)
+                        operation = "removing the working directory"
                         shutil.rmtree(staging)
                         log.write(f'[:=0] {timestamp()} "{job.archive_path}"')
                     except OSError as error:
-                        log.write(f'[:!108] {error}; recovery files: "{staging}"')
+                        log.write(f'[:!108] Failed while {operation}: {error}; recovery files: "{staging}"')
                         highest = max(highest, int(ExitCode.BACKUP_STATE_ERROR))
                 # Only a successful source run can remove archives for vanished/empty/excluded folders.
                 if highest == 0:
@@ -1296,6 +1336,8 @@ def create_argument_parser() -> argparse.ArgumentParser:
                         help="rebuild every archive safely; implies --incremental")
     parser.add_argument("--verify-content", action="store_true",
                         help="compare SHA-256 file hashes; implies --incremental and reads all files")
+    parser.add_argument("--fft", action="store_true",
+                        help="allow timestamp differences below 2 seconds between runs (FAT precision); implies --incremental")
     return parser
 
 
@@ -1339,8 +1381,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"\n=== Source {source_number}/{len(sources)}: {source} ===\n",
                     flush=True,
                 )
-            backup_runner = run_incremental_backup if (arguments.incremental or arguments.rebuild or arguments.verify_content) else run_backup
-            extra_options = {"rebuild": arguments.rebuild, "verify_content": arguments.verify_content} if backup_runner is run_incremental_backup else {}
+            backup_runner = run_incremental_backup if (arguments.incremental or arguments.rebuild or arguments.verify_content or arguments.fft) else run_backup
+            extra_options = {"rebuild": arguments.rebuild, "verify_content": arguments.verify_content, "fft": arguments.fft} if backup_runner is run_incremental_backup else {}
             return_code = backup_runner(
                 source,
                 destination,

@@ -392,6 +392,75 @@ class BackupIntegrationTests(unittest.TestCase):
             self.assertNotIn("[!<<]", log_text)
 
 
+class TimestampComparisonTests(unittest.TestCase):
+    def test_fft_boundary_and_exact_comparison(self):
+        before = {"file": {"size": 10, "mtime_ns": 10_000_000_000}}
+        for delta in (0, 1, -1, 1_999_999_999, -1_999_999_999,
+                      2_000_000_000, -2_000_000_000, 2_000_000_001):
+            after = {"file": {"size": 10, "mtime_ns": 10_000_000_000 + delta}}
+            with self.subTest(delta=delta):
+                self.assertEqual(abs(delta) < 2_000_000_000,
+                                 ArcTree.snapshots_match(before, after, fft=True))
+                self.assertEqual(delta == 0, ArcTree.snapshots_match(before, after, fft=False))
+
+    def test_fft_requires_exact_names_sizes_and_hashes(self):
+        before = {"file": {"size": 10, "mtime_ns": 10_000_000_000, "sha256": "abc"}}
+        for after in (
+            {"renamed": before["file"]}, {},
+            {"file": {**before["file"], "size": 11}},
+            {"file": {**before["file"], "sha256": "def"}},
+            {"file": {"size": 10, "mtime_ns": 10_000_000_000}},
+        ):
+            with self.subTest(after=after):
+                self.assertFalse(ArcTree.snapshots_match(before, after, fft=True))
+
+
+class StateWriteTests(unittest.TestCase):
+    def test_transient_windows_locks_are_retried(self):
+        for code in (32, 33):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "state.json"
+                path.write_text("old", encoding="utf-8")
+                error = OSError("locked")
+                error.winerror = code
+                real_replace = Path.replace
+                attempts = 0
+
+                def briefly_locked(source, destination):
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts <= 2:
+                        raise error
+                    return real_replace(source, destination)
+
+                with patch.object(Path, "replace", briefly_locked), patch("ArcTree.time.sleep") as sleep:
+                    ArcTree.save_backup_state(path, {"version": 1})
+                self.assertEqual(3, attempts)
+                self.assertEqual(2, sleep.call_count)
+                self.assertEqual({"version": 1}, json.loads(path.read_text()))
+                self.assertEqual([path], list(Path(directory).iterdir()))
+
+    def test_persistent_lock_is_bounded_and_keeps_old_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text("old", encoding="utf-8")
+            error = OSError("locked")
+            error.winerror = 32
+            with patch.object(Path, "replace", side_effect=error) as replace, patch("ArcTree.time.sleep") as sleep:
+                with self.assertRaises(OSError):
+                    ArcTree.save_backup_state(path, {"version": 1})
+            self.assertEqual(8, replace.call_count)
+            self.assertEqual(7, sleep.call_count)
+            self.assertEqual("old", path.read_text())
+            self.assertEqual([path], list(Path(directory).iterdir()))
+
+    def test_other_errors_are_not_retried(self):
+        with patch.object(Path, "replace", side_effect=PermissionError("denied")), patch("ArcTree.time.sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                ArcTree.replace_with_retry(Path("source"), Path("destination"))
+        sleep.assert_not_called()
+
+
 class IncrementalTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -431,6 +500,58 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
         self.assertEqual(stat.st_mtime_ns, self.archive.stat().st_mtime_ns)
+
+    def test_fft_skips_rounded_source_and_archive_without_resetting_state(self):
+        import os
+        self.assertEqual(0, self.run_backup())
+        state_path = self.destination / ".arctree-state.json"
+        original_state = state_path.read_bytes()
+        for path in (self.file, self.archive):
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_500_000_000))
+        with patch("ArcTree.subprocess.run") as launch:
+            self.assertEqual(0, self.run_backup(fft=True))
+        launch.assert_not_called()
+        self.assertEqual(original_state, state_path.read_bytes())
+        # Strict mode still notices the difference; enabling FFT didn't move the baseline.
+        with patch("ArcTree.subprocess.run", wraps=subprocess.run) as launch:
+            self.assertEqual(0, self.run_backup())
+        launch.assert_called_once()
+
+    def test_fft_does_not_hide_changes_during_archiving(self):
+        import os
+        real_run = ArcTree.subprocess.run
+        def change_timestamp(*args, **kwargs):
+            result = real_run(*args, **kwargs)
+            stat = self.file.stat()
+            os.utime(self.file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+            return result
+        with patch("ArcTree.subprocess.run", side_effect=change_timestamp):
+            self.assertEqual(109, self.run_backup(fft=True))
+        self.assertFalse(self.archive.exists())
+
+    def test_state_lock_after_archive_replacement_leaves_no_work_directory(self):
+        real_replace = Path.replace
+        attempts = 0
+
+        def locked_checkpoint(source, destination):
+            nonlocal attempts
+            if destination.name == ".arctree-state.json":
+                attempts += 1
+                if attempts in (2, 3):
+                    error = OSError("state file in use")
+                    error.winerror = 32
+                    raise error
+            return real_replace(source, destination)
+
+        with patch.object(Path, "replace", locked_checkpoint), patch("ArcTree.time.sleep"):
+            self.assertEqual(0, self.run_backup())
+        self.assertEqual(4, attempts)
+        self.assertEqual([], list(self.destination.glob(".arctree-work-*")))
+        self.assertEqual(["first"], list(self.contents().values()))
+        with patch("ArcTree.subprocess.run") as launch:
+            self.assertEqual(0, self.run_backup())
+        launch.assert_not_called()
 
     def test_add_modify_delete_and_rename(self):
         self.assertEqual(0, self.run_backup())
@@ -489,11 +610,11 @@ class IncrementalTests(unittest.TestCase):
 
     def test_hash_detects_same_size_and_timestamp_change(self):
         import os
-        self.assertEqual(0, self.run_backup(verify_content=True))
+        self.assertEqual(0, self.run_backup(verify_content=True, fft=True))
         stat = self.file.stat()
         self.file.write_text("other", encoding="utf-8")
         os.utime(self.file, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        self.assertEqual(0, self.run_backup(verify_content=True))
+        self.assertEqual(0, self.run_backup(verify_content=True, fft=True))
         self.assertEqual(["other"], list(self.contents().values()))
 
     def test_archiver_failure_retains_old_archive_and_retries(self):
@@ -590,12 +711,13 @@ class IncrementalTests(unittest.TestCase):
             self.run_backup()
 
     def test_cli_incremental_and_implicit_modes(self):
-        for option in ("--incremental", "--rebuild", "--verify-content"):
+        for option in ("--incremental", "--rebuild", "--verify-content", "--fft"):
             with self.subTest(option=option), patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_incremental_backup", return_value=0) as backup:
                 self.assertEqual(0, ArcTree.main([str(self.source), str(self.destination), option]))
                 backup.assert_called_once()
                 self.assertEqual(option == "--rebuild", backup.call_args.kwargs["rebuild"])
                 self.assertEqual(option == "--verify-content", backup.call_args.kwargs["verify_content"])
+                self.assertEqual(option == "--fft", backup.call_args.kwargs["fft"])
 
     def test_split_volume_replacement_and_rollback(self):
         target = self.destination / "test.rar"
