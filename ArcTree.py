@@ -16,6 +16,7 @@ import time
 import json
 import re
 import shutil
+import signal
 import stat as stat_module
 import subprocess
 import sys
@@ -33,6 +34,8 @@ DEFAULT_ARCHIVER = "rar"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("ArcTree.json")
 STATE_FILENAME = ".arctree-state.json"
 STATE_BACKUP_FILENAME = STATE_FILENAME + ".bak"
+WORK_PREFIX = ".arctree-work-"
+QUARANTINE_PREFIX = ".arctree-quarantine-"
 # Built-in defaults; external JSON files replace this configuration in full.
 DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
  'archivers': {'zip': {'executable': 'PkZipC',
@@ -218,6 +221,7 @@ class ExitCode(IntEnum):
     ARCHIVER_LAUNCH_FAILED = 107
     BACKUP_STATE_ERROR = 108
     SOURCE_CHANGED = 109
+    INTERRUPTED = 130
 
 
 class ArcTreeError(Exception):
@@ -1080,6 +1084,23 @@ def prepared_command(executable: Path, archiver: ArchiverConfig, job: ArchiveJob
         shutil.rmtree(folder)
 
 
+def run_archiver(command: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess:
+    """Wait for the direct child to stop before unwinding the destination lock."""
+    with subprocess.Popen(command, cwd=cwd) as process:
+        try:
+            while True:
+                try:
+                    # Windows console signals need Python to regain control even
+                    # when the child ignores Ctrl-C or Ctrl-Break.
+                    return subprocess.CompletedProcess(command, process.wait(timeout=0.25 if os.name == "nt" else None))
+                except subprocess.TimeoutExpired:
+                    continue
+        except KeyboardInterrupt:
+            process.kill()
+            process.wait()
+            raise
+
+
 def run_backup(
     source: Path,
     destination: Path,
@@ -1159,7 +1180,7 @@ def run_backup(
                         f"[:=>] {timestamp()} {source_parent}>"
                         f"{subprocess.list2cmdline(command)}"
                     )
-                    result = subprocess.run(command, cwd=source_parent, check=False)
+                    result = run_archiver(command, cwd=source_parent)
             except OSError as error:
                 elapsed = duration_stamp(local_now() - archive_started_at)
                 log.write(
@@ -1361,6 +1382,19 @@ def validate_backup_state(state: dict) -> None:
                 raise ValueError("Unsafe archive filename in backup state")
             if "pending" in entry and not isinstance(entry["pending"], bool):
                 raise ValueError("Invalid pending flag in backup state")
+            work_directories = entry.get("work_directories", {})
+            if not isinstance(work_directories, dict):
+                raise ValueError("Invalid working directory state")
+            for directory, operation in work_directories.items():
+                if (not isinstance(directory, str) or not re.fullmatch(r"\.arctree-work-[A-Za-z0-9_-]+", directory)
+                        or Path(directory).name != directory or any(char in directory for char in "/\\:")
+                        or not isinstance(operation, dict) or not isinstance(operation.get("archive"), str)):
+                    raise ValueError("Invalid working directory association")
+                target = operation["archive"]
+                if (target in ("", ".", "..") or Path(target).name != target
+                        or any(char in target for char in "/\\:")
+                        or target.casefold() in {STATE_FILENAME, STATE_BACKUP_FILENAME, ".arctree-state.lock"}):
+                    raise ValueError("Unsafe working archive filename")
             for artifact, metadata in entry.get("artifacts", {}).items():
                 if (not is_archive_artifact(name, artifact) or not isinstance(metadata, dict)
                         or type(metadata.get("size")) is not int or metadata["size"] < 0
@@ -1527,11 +1561,15 @@ def run_incremental_backup(
                                     for name in files
                                 ))
                             jobs.append((job, files))
-                owned_names = {entry["archive"].casefold() for entry in entries.values()}
+                owned_names = {name.casefold() for entry in entries.values()
+                               for name in (entry["archive"], *(operation["archive"]
+                                            for operation in entry.get("work_directories", {}).values()))}
                 requested_names = owned_names | {job.archive_path.name.casefold() for job, _ in jobs}
                 for other_key, other_entries in state["sources"].items():
                     if other_key != key and requested_names.intersection(
-                        entry["archive"].casefold() for entry in other_entries.values()
+                        name.casefold() for entry in other_entries.values()
+                        for name in (entry["archive"], *(operation["archive"]
+                                     for operation in entry.get("work_directories", {}).values()))
                     ):
                         raise ValueError("Archive names collide with another incremental source or mode")
                 active = {job.directory.relative_to(source).as_posix() for job, _ in jobs}
@@ -1590,13 +1628,16 @@ def run_incremental_backup(
                                 write_dry_run_action(log, counts, "REMOVE", old_path,
                                                      detail="after successful replacement")
                         continue
-                    # Persist pending before launching; interrupted updates must never be skipped.
-                    entries[relative] = {**previous, "archive": previous.get("archive", job.archive_path.name), "pending": True}
+                    # Save the operation association before native tools can write files.
+                    staging = create_work_directory(destination, prefix=WORK_PREFIX)
+                    work_directories = {**previous.get("work_directories", {}),
+                                        staging.name: {"archive": job.archive_path.name}}
+                    entries[relative] = {**previous, "archive": previous.get("archive", job.archive_path.name),
+                                         "pending": True, "work_directories": work_directories}
                     save_backup_state(state_path, state)
                     log.write(f'[:->] {timestamp()} {"Rebuild" if must_rebuild else "Update"}: "{job.directory}"'
                               + (f"; {detail}" if job.recursive else ""))
                     # Keep staging on failure, including rollback volumes, for recovery.
-                    staging = create_work_directory(destination, prefix=".arctree-work-")
                     rollback = staging / "previous"
                     rollback.mkdir()
                     staged_path = staging / job.archive_path.name
@@ -1609,7 +1650,7 @@ def run_incremental_backup(
                         operation = "running the archiver"
                         with prepared_command(executable, archiver, staged_job) as command:
                             log.write(f"[:=>] {subprocess.list2cmdline(command)}")
-                            result = subprocess.run(command, cwd=source.parent, check=False)
+                            result = run_archiver(command, cwd=source.parent)
                         if result.returncode != 0:
                             log.write(f"[:!{result.returncode}] {archiver.error_message(result.returncode)}; previous archive retained")
                             highest = max(highest, abs(result.returncode))
@@ -1634,11 +1675,15 @@ def run_incremental_backup(
                             for old in find_archive_artifacts(destination / previous["archive"]):
                                 old.unlink()
                         entries[relative] = {"archive": job.archive_path.name, "files": after,
-                            "settings": job_fingerprint, "artifacts": artifact_snapshot(job.archive_path)}
+                            "settings": job_fingerprint, "artifacts": artifact_snapshot(job.archive_path),
+                            "work_directories": work_directories}
                         operation = "saving state after archive replacement"
                         save_backup_state(state_path, state)
                         operation = "removing the working directory"
                         shutil.rmtree(staging)
+                        # The saved association also covers a crash during directory removal.
+                        # Missing associations can be pruned by cleanup without another checkpoint.
+                        del work_directories[staging.name]
                         log.write(f'[:=0] {timestamp()} "{job.archive_path}"')
                     except OSError as error:
                         log.write(f'[:!108] Failed while {operation}: {error}; recovery files: "{staging}"')
@@ -1662,14 +1707,23 @@ def run_incremental_backup(
                     for relative in list(entries):
                         if relative not in active:
                             old_path = destination / entries[relative]["archive"]
+                            remaining_work = {name: operation for name, operation
+                                              in entries[relative].get("work_directories", {}).items()
+                                              if backup_marker_exists(destination / name)}
                             if dry_run:
                                 detail = ("obsolete archive; after successful backup" if find_archive_artifacts(old_path)
                                           else "obsolete state record; no archive files")
+                                if remaining_work:
+                                    detail += "; retain PENDING state until associated working directories are cleaned"
                                 write_dry_run_action(log, counts, "REMOVE", old_path, detail=detail)
                                 continue
                             for artifact in find_archive_artifacts(old_path):
                                 artifact.unlink()
-                            del entries[relative]
+                            if remaining_work:
+                                entries[relative] = {**entries[relative], "pending": True,
+                                                     "work_directories": remaining_work}
+                            else:
+                                del entries[relative]
                             save_backup_state(state_path, state)
                             log.write(f'[:--] {timestamp()} Removed obsolete archive: "{old_path}"')
                 if dry_run:
@@ -1854,6 +1908,193 @@ def run_status(
     return int(ExitCode.STATUS_PROBLEMS) if problems or lock_present or snapshot.issues else 0
 
 
+@dataclass(frozen=True)
+class CleanupAction:
+    scope: str
+    relative: str
+    archive: str
+    kind: str
+    archive_names: tuple[str, ...]
+    observed: dict
+    keep_files: tuple[Path, ...]
+    move_files: tuple[Path, ...]
+    work_paths: tuple[Path, ...]
+    work_files: tuple[Path, ...]
+
+
+def cleanup_path_stat(path: Path):
+    """Inspect owned paths without following symlinks or Windows junctions."""
+    value = path.lstat()
+    if (stat_module.S_ISLNK(value.st_mode)
+            or getattr(value, "st_file_attributes", 0) & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise ValueError(f'Cleanup refuses a linked path: "{path}"')
+    return value
+
+
+def cleanup_artifacts(destination: Path, names: Sequence[str]) -> dict:
+    artifacts = {}
+    for path in sorted(destination.iterdir(), key=lambda item: item.name.casefold()):
+        if any(is_archive_artifact(name, path.name) for name in names):
+            value = cleanup_path_stat(path)
+            if not stat_module.S_ISREG(value.st_mode):
+                raise ValueError(f'Cleanup refuses a non-file archive: "{path}"')
+            artifacts[path.name] = {"size": value.st_size, "mtime_ns": value.st_mtime_ns}
+    return artifacts
+
+
+def cleanup_work_files(directory: Path) -> list[Path]:
+    """List a moved directory for review, never traversing links inside it."""
+    files = []
+    pending = [directory]
+    while pending:
+        for path in sorted(pending.pop().iterdir(), key=lambda item: item.name.casefold()):
+            value = path.lstat()
+            linked = (stat_module.S_ISLNK(value.st_mode)
+                      or getattr(value, "st_file_attributes", 0) & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+            if stat_module.S_ISDIR(value.st_mode) and not linked:
+                pending.append(path)
+            else:
+                files.append(path)
+    return files
+
+
+def plan_archive_cleanup(destination: Path, state: dict) -> tuple[list[CleanupAction], list[str]]:
+    """Select unfinished owned records; ambiguous ownership leaves the affected records untouched."""
+    records = [(scope, relative, entry) for scope, entries in state["sources"].items()
+               for relative, entry in entries.items()]
+    archive_owners: dict[str, set[tuple[str, str]]] = {}
+    work_owners: dict[str, set[tuple[str, str]]] = {}
+    for scope, relative, entry in records:
+        owner = (scope, relative)
+        for name in (entry["archive"], *(operation["archive"]
+                     for operation in entry.get("work_directories", {}).values())):
+            archive_owners.setdefault(name.casefold(), set()).add(owner)
+        for name in entry.get("work_directories", {}):
+            work_owners.setdefault(name.casefold(), set()).add(owner)
+    actions, warnings = [], []
+    for scope, relative, entry in records:
+        work = entry.get("work_directories", {})
+        if not entry.get("pending") and not work:
+            continue
+        owner = (scope, relative)
+        names = tuple(dict.fromkeys((entry["archive"], *(operation["archive"] for operation in work.values()))))
+        conflict = any(owners != {owner} and any(
+            is_archive_artifact(name, other) or is_archive_artifact(other, name) for name in names)
+            for other, owners in archive_owners.items())
+        conflict = conflict or any(work_owners[name.casefold()] != {owner} for name in work)
+        if conflict:
+            warnings.append(f'Conflicting ownership; archive and state left unchanged: "{destination / entry["archive"]}"')
+            continue
+        observed = cleanup_artifacts(destination, names)
+        primary = {name: value for name, value in observed.items() if is_archive_artifact(entry["archive"], name)}
+        expected = entry.get("artifacts", {})
+        primary_metadata = {name.casefold(): value for name, value in primary.items()}
+        expected_metadata = {name.casefold(): value for name, value in expected.items()}
+        verified = bool(expected) and all(primary_metadata.get(name) == value for name, value in expected_metadata.items())
+        keep_files = tuple(destination / name for name in observed
+                           if not entry.get("pending") or verified and name.casefold() in expected_metadata)
+        move_files = tuple(destination / name for name in observed if destination / name not in keep_files)
+        work_paths, work_files = [], []
+        for name in work:
+            path = destination / name
+            try:
+                value = cleanup_path_stat(path)
+            except FileNotFoundError:
+                continue
+            if not stat_module.S_ISDIR(value.st_mode) or path.resolve().parent != destination.resolve():
+                raise ValueError(f'Invalid owned working directory: "{path}"')
+            work_paths.append(path)
+            work_files.extend(cleanup_work_files(path))
+        kind = ("KEEP" if verified else "QUARANTINE" if observed else "FORGET") if entry.get("pending") else "WORK"
+        actions.append(CleanupAction(scope, relative, entry["archive"], kind, names, observed,
+                                     keep_files, move_files, tuple(work_paths), tuple(work_files)))
+    for path in sorted(destination.iterdir(), key=lambda item: item.name.casefold()):
+        if (path.name.casefold().startswith(WORK_PREFIX) and path.name.casefold() not in work_owners
+                and not path.is_file()):
+            warnings.append(f'Working path has no saved operation association; left unchanged: "{path}"')
+    return actions, warnings
+
+
+def cleanup_quarantine_target(root: Path, destination: Path, path: Path, *, work: bool = False) -> Path:
+    relative = path.relative_to(destination)
+    return root / ("work" if work else "archives") / relative
+
+
+def run_archive_cleanup(destination: Path, *, dry_run: bool = False) -> int:
+    """Quarantine uncertain files and clear unfinished records under the backup lock; never delete archives."""
+    state_path = destination / STATE_FILENAME
+    quarantine = destination / f"{QUARANTINE_PREFIX}{uuid.uuid4().hex}"
+    try:
+        with backup_session(destination, incremental=True, dry_run=dry_run):
+            snapshot = read_backup_state(state_path)
+            state = snapshot.state
+            actions, warnings = plan_archive_cleanup(destination, state)
+            print(f'ArcTree archive cleanup{" dry run" if dry_run else ""}: "{destination}"')
+            for code, message in snapshot.issues:
+                print(f"[{code}] {message}")
+            if snapshot.issues:
+                print(f'[REPAIR_STATE] "{state_path}" and "{state_backup_path(state_path)}"')
+            for action in actions:
+                print(f'[{action.kind}] "{destination / action.archive}"')
+                reason = {"FORGET": "No archive files found", "KEEP": "Keep the last successful files matching saved metadata",
+                          "QUARANTINE": "No complete previous archive matches saved metadata; preserve found files in quarantine",
+                          "WORK": "Clean working-directory associations; published archive is retained"}[action.kind]
+                print(f"  {reason}")
+                change = ("remove record" if action.kind in {"FORGET", "QUARANTINE"}
+                          else "remove working-directory associations" if action.kind == "WORK"
+                          else "clear PENDING and working-directory associations")
+                print(f"  State: sources[{action.scope!r}][{action.relative!r}]: {change}")
+                for path in action.keep_files:
+                    print(f'  KEEP_FILE "{path}"')
+                for path in (*action.move_files, *action.work_paths):
+                    print(f'  MOVE "{path}" -> "{cleanup_quarantine_target(quarantine, destination, path, work=path in action.work_paths)}"')
+                for path in action.work_files:
+                    print(f'    FILE "{path}" -> "{cleanup_quarantine_target(quarantine, destination, path, work=True)}"')
+            for warning in warnings:
+                print(f"[LEAVE] {warning}")
+            moving = any(action.move_files or action.work_paths for action in actions)
+            if moving:
+                print(f'[MANIFEST] "{quarantine / "manifest.json"}"; includes original state and planned moves')
+            if not dry_run:
+                if snapshot.issues:
+                    save_backup_state(state_path, state)
+                if moving:
+                    quarantine.mkdir(mode=0o777 if os.name == "nt" else 0o700)
+                    (quarantine / "archives").mkdir()
+                    (quarantine / "work").mkdir()
+                    manifest = {"version": 1, "destination": str(destination), "state": state,
+                                "actions": [{"scope": action.scope, "relative": action.relative,
+                                             "archive": action.archive, "kind": action.kind,
+                                             "observed": action.observed,
+                                             "moves": [{"from": str(path), "to": str(cleanup_quarantine_target(quarantine, destination, path, work=path in action.work_paths))}
+                                                       for path in (*action.move_files, *action.work_paths)]}
+                                            for action in actions]}
+                    manifest["sha256"] = state_checksum(manifest)
+                    write_state_copy(quarantine / "manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+                for action in actions:
+                    if cleanup_artifacts(destination, action.archive_names) != action.observed:
+                        raise ValueError(f'Archive files changed after cleanup planning: "{action.archive}"')
+                    for path in (*action.move_files, *action.work_paths):
+                        cleanup_path_stat(path)
+                        target = cleanup_quarantine_target(quarantine, destination, path, work=path in action.work_paths)
+                        if backup_marker_exists(target):
+                            raise ValueError(f'Quarantine target already exists: "{target}"')
+                        path.rename(target)
+                    entries = state["sources"][action.scope]
+                    if action.kind in {"FORGET", "QUARANTINE"}:
+                        del entries[action.relative]
+                    else:
+                        entries[action.relative] = {key: value for key, value in entries[action.relative].items()
+                                                    if key not in {"pending", "work_directories"}}
+                    save_backup_state(state_path, state)
+            else:
+                validate_backup_destination(destination, incremental=True)
+            print(f'Cleanup {"planned" if dry_run else "finished"}: records={len(actions)}, left={len(warnings)}')
+            return int(ExitCode.STATUS_PROBLEMS) if warnings else 0
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise ArcTreeError(f'Archive cleanup failed: {error}; quarantine: "{quarantine}"', ExitCode.BACKUP_STATE_ERROR) from error
+
+
 def archive_size(value: str) -> int:
     """Parse positive byte counts, with decimal or binary size suffixes."""
     match = re.fullmatch(r"(\d+)\s*(B|KB|MB|GB|KIB|MIB|GIB)?", value.strip(), re.IGNORECASE)
@@ -1866,7 +2107,7 @@ def archive_size(value: str) -> int:
 
 def create_argument_parser() -> argparse.ArgumentParser:
     root_parser = argparse.ArgumentParser(
-        description="Back up directory trees and report archive problems",
+        description="Back up directory trees, report problems, and clean unfinished archives",
     )
     commands = root_parser.add_subparsers(dest="command", required=True)
     parser = commands.add_parser(
@@ -1969,6 +2210,16 @@ def create_argument_parser() -> argparse.ArgumentParser:
                                help="also save the report to a UTF-8 text file")
     status_parser.add_argument("--fft", action="store_true",
                                help="allow archive timestamp differences below 2 seconds")
+    archive_parser = commands.add_parser("archive", help="manage existing archives without source folders or archivers")
+    archive_commands = archive_parser.add_subparsers(dest="archive_command", required=True)
+    cleanup_parser = archive_commands.add_parser("cleanup", help="clear unfinished records and quarantine uncertain files")
+    cleanup_parser.set_defaults(command_parser=cleanup_parser)
+    cleanup_parser.add_argument("destination_path", type=Path, metavar="DESTINATION",
+                                help="existing archive destination")
+    cleanup_parser.add_argument("--unfinished", action="store_true", required=True,
+                                help="clean only unfinished state records and associated working directories")
+    cleanup_parser.add_argument("--dry-run", action="store_true",
+                                help="show files and state changes without writes, moves, or a lock")
     return root_parser
 
 
@@ -1978,6 +2229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = arguments.command_parser
 
     try:
+        if arguments.command == "archive":
+            return run_archive_cleanup(existing_directory(arguments.destination_path), dry_run=arguments.dry_run)
         if arguments.command == "status":
             return run_status(
                 existing_directory(arguments.destination_path),
@@ -2085,5 +2338,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise
 
 
+def run_cli(argv: Sequence[str] | None = None) -> int:
+    """Handle console interrupts once, allowing existing context managers to finish cleanup."""
+    previous = {}
+    stopping = False
+
+    def interrupted(signum, frame):
+        nonlocal stopping
+        # A second keypress must not interrupt child termination or lock removal.
+        if stopping:
+            return
+        stopping = True
+        raise KeyboardInterrupt
+
+    try:
+        for name in ("SIGINT", "SIGBREAK"):
+            signum = getattr(signal, name, None)
+            if signum is not None:
+                previous[signum] = signal.getsignal(signum)
+                signal.signal(signum, interrupted)
+        return main(argv)
+    except KeyboardInterrupt:
+        print("\nArcTree: Interrupted by user. [RC=130]", file=sys.stderr)
+        return int(ExitCode.INTERRUPTED)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli())
