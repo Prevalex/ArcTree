@@ -1,16 +1,25 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import sys
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import ArcTree
+
+
+def directory_snapshot(directory: Path) -> dict:
+    return {path.relative_to(directory).as_posix():
+            (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+            for path in [directory, *directory.rglob("*")]}
 
 
 class ConfigTests(unittest.TestCase):
@@ -21,6 +30,13 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("-v4294963200b", archivers["rar"].arguments)
         self.assertIsNone(archivers["7z"].nothing_to_do_code)
         self.assertEqual("Nothing to do!", archivers["zip"].exit_codes[8])
+        self.assertEqual("-ms", archivers["rar"].store_only)
+        self.assertIsNone(archivers["zip"].store_only)
+        self.assertIsNone(archivers["7z"].store_only)
+        self.assertEqual(
+            ArcTree.DEFAULT_CONFIG,
+            json.loads(ArcTree.DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")),
+        )
 
 
     def test_missing_config_uses_built_in_defaults(self) -> None:
@@ -28,6 +44,42 @@ class ConfigTests(unittest.TestCase):
             archivers = ArcTree.load_archiver_configs(Path(directory) / "missing.json")
         self.assertEqual({"zip", "rar", "7z"}, archivers.keys())
         self.assertIn("-v4294963200b", archivers["rar"].arguments)
+        self.assertEqual("-ms", archivers["rar"].store_only)
+
+    def test_store_only_config_is_optional_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "custom.json"
+            config = json.loads(json.dumps(ArcTree.DEFAULT_CONFIG))
+            rar_config = config["archivers"]["rar"]
+            del rar_config["store_only"]
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            self.assertIsNone(ArcTree.load_archiver_configs(config_path)["rar"].store_only)
+            for value in (None, "--store="):
+                with self.subTest(value=value):
+                    rar_config["store_only"] = value
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                    self.assertEqual(value, ArcTree.load_archiver_configs(config_path)["rar"].store_only)
+            for value in ("", "  ", False, 42, [], {}):
+                with self.subTest(value=value):
+                    rar_config["store_only"] = value
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                    with self.assertRaises(ArcTree.ArcTreeError) as raised:
+                        ArcTree.load_archiver_configs(config_path)
+                    self.assertEqual(ArcTree.ExitCode.INVALID_ARGUMENTS, raised.exception.return_code)
+                    self.assertIn("store_only", str(raised.exception))
+
+    def test_recursive_commands_are_optional_and_validated(self) -> None:
+        config = dict(ArcTree.DEFAULT_CONFIG["archivers"]["rar"])
+        del config["recursive_arguments"]
+        self.assertIsNone(ArcTree.ArchiverConfig.from_mapping("old", config, volume_size_bytes=123).recursive_arguments)
+        config["recursive_arguments"] = ["u", "-v{volume_size_bytes}b", "-scfl"]
+        self.assertEqual(("u", "-v123b", "-scfl"),
+                         ArcTree.ArchiverConfig.from_mapping("custom", config, volume_size_bytes=123).recursive_arguments)
+        for value in ([], "-r", [False], ["{unknown}"]):
+            with self.subTest(value=value):
+                config["recursive_arguments"] = value
+                with self.assertRaises(ValueError):
+                    ArcTree.ArchiverConfig.from_mapping("bad", config, volume_size_bytes=123)
 
     def test_external_config_replaces_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -53,7 +105,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "export.json"
             with patch("ArcTree.run_backup") as backup, redirect_stdout(StringIO()):
-                self.assertEqual(0, ArcTree.main(["--export-config", str(config_path)]))
+                self.assertEqual(0, ArcTree.main(["backup", "--export-config", str(config_path)]))
             backup.assert_not_called()
             self.assertEqual(ArcTree.DEFAULT_CONFIG, json.loads(config_path.read_text(encoding="utf-8")))
             self.assertEqual(
@@ -65,7 +117,7 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "ArcTree.json"
             with patch("ArcTree.DEFAULT_CONFIG_PATH", config_path), redirect_stdout(StringIO()):
-                self.assertEqual(0, ArcTree.main(["--export-config"]))
+                self.assertEqual(0, ArcTree.main(["backup", "--export-config"]))
             config_path.write_text("custom content", encoding="utf-8")
             with self.assertRaises(ArcTree.ArcTreeError):
                 ArcTree.export_config(config_path)
@@ -138,18 +190,41 @@ class IgnoreTests(unittest.TestCase):
             common = root / "common.ignore"
             common.write_text("cache/", encoding="utf-8")
             with patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_backup", return_value=0) as backup:
-                self.assertEqual(0, ArcTree.main([str(source), str(destination), "--exclude-from", str(common)]))
+                self.assertEqual(0, ArcTree.main(["backup", str(source), str(destination), "--exclude-from", str(common)]))
             self.assertEqual(2, len(backup.call_args.kwargs["ignore_rules"]))
 
     def test_help_describes_source_lists(self) -> None:
-        help_text = ArcTree.create_argument_parser().format_help()
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            ArcTree.main(["backup", "-h"])
+        self.assertEqual(0, raised.exception.code)
+        help_text = output.getvalue()
         self.assertIn("@listfile", help_text)
         self.assertIn("@backup.lst", help_text)
 
 
 class ArgumentParserTests(unittest.TestCase):
+    def test_modes_have_separate_help_and_require_an_explicit_command(self) -> None:
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            ArcTree.main(["-h"])
+        self.assertEqual(0, raised.exception.code)
+        self.assertIn("backup", output.getvalue())
+        self.assertIn("status", output.getvalue())
+        self.assertNotIn("--group-size", output.getvalue())
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            ArcTree.main(["status", "-h"])
+        self.assertEqual(0, raised.exception.code)
+        self.assertIn("--report", output.getvalue())
+        self.assertNotIn("--incremental", output.getvalue())
+        for arguments in ([], ["Source", "Backup"], ["--export-config"], ["status", "Backup", "--group-size", "100MB"]):
+            with self.subTest(arguments=arguments), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                ArcTree.main(arguments)
+            self.assertEqual(2, raised.exception.code)
+
     def test_slash_naming_is_the_default(self) -> None:
-        arguments = ArcTree.create_argument_parser().parse_args(["Source", "Backup"])
+        arguments = ArcTree.create_argument_parser().parse_args(["backup", "Source", "Backup"])
 
         self.assertTrue(arguments.use_slash)
 
@@ -158,7 +233,7 @@ class ArgumentParserTests(unittest.TestCase):
 
         for option in ("-b", "--square", "--square-brackets", "--square_brackets"):
             with self.subTest(option=option):
-                arguments = parser.parse_args(["Source", "Backup", option])
+                arguments = parser.parse_args(["backup", "Source", "Backup", option])
                 self.assertFalse(arguments.use_slash)
 
     def test_legacy_slash_options_remain_accepted(self) -> None:
@@ -166,8 +241,542 @@ class ArgumentParserTests(unittest.TestCase):
 
         for option in ("-s", "--slash"):
             with self.subTest(option=option):
-                arguments = parser.parse_args(["Source", "Backup", option])
+                arguments = parser.parse_args(["backup", "Source", "Backup", option])
                 self.assertTrue(arguments.use_slash)
+
+
+class StatusTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.destination = Path(self.temporary.name) / "Backup"
+        self.destination.mkdir()
+        self.state = {"version": 1, "sources": {}}
+        self.state_path = self.destination / ".arctree-state.json"
+        self.archivers = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)
+
+    def archive(self, name: str, data: bytes = b"archive") -> Path:
+        path = self.destination / name
+        path.write_bytes(data)
+        return path
+
+    def record(self, name: str, *artifacts: str, scope: str = "Source", pending: bool = False) -> None:
+        metadata = {}
+        for artifact in artifacts or (name,):
+            stat = (self.destination / artifact).stat()
+            metadata[artifact] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+        entry = {"archive": name, "files": {}, "artifacts": metadata}
+        if pending:
+            entry["pending"] = True
+        self.state["sources"].setdefault(scope, {})[name] = entry
+        ArcTree.save_backup_state(self.state_path, self.state)
+
+    def status(self, *options: str):
+        output = StringIO()
+        with redirect_stdout(output):
+            result = ArcTree.main(["status", str(self.destination), *options])
+        return result, output.getvalue()
+
+    def test_untracked_archives_and_volumes_are_grouped_without_changing_files(self) -> None:
+        names = ("old.rar", "split.part1.rar", "split.part2.rar", "seven.7z.001", "seven.7z.002", "zip.zip", "zip.z01")
+        for name in names:
+            self.archive(name)
+        self.archive("notes.txt")
+        temporary = self.destination / ".arctree-work-old"
+        temporary.mkdir()
+        (temporary / "ignored.rar").touch()
+        before = {path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+                  for path in self.destination.iterdir() if path.is_file()}
+        result, report = self.status()
+        self.assertEqual(1, result)
+        self.assertEqual(4, report.count("[UNTRACKED]"))
+        self.assertIn("split.part1.rar, split.part2.rar", report)
+        self.assertIn("seven.7z.001, seven.7z.002", report)
+        self.assertNotIn("notes.txt", report)
+        self.assertNotIn("ignored.rar", report)
+        self.assertIn("Problem archives: 4", report)
+        self.assertEqual(before, {path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+                                 for path in self.destination.iterdir() if path.is_file()})
+        self.assertFalse(self.state_path.exists())
+
+    def test_healthy_archives_from_all_scopes_are_omitted_including_custom_extensions(self) -> None:
+        for name, artifacts, scope in (
+            ("healthy.rar", ("healthy.rar",), "First"),
+            ("parts.7z", ("parts.7z.001", "parts.7z.002"), "Second"),
+            ("custom.arc", ("custom.arc",), "Third"),
+            ("folder.part1.rar", ("folder.part1.rar",), "Fourth"),
+            ("custom.json", ("custom.json",), "Fifth"),
+            ("custom.bak", ("custom.bak",), "Sixth"),
+        ):
+            for artifact in artifacts:
+                self.archive(artifact)
+            self.record(name, *artifacts, scope=scope)
+        result, report = self.status()
+        self.assertEqual(0, result)
+        self.assertIn("Problem archives: 0", report)
+        for name in ("healthy.rar", "parts.7z", "custom.arc", "folder.part1.rar", "custom.json", "custom.bak"):
+            self.assertNotIn(name, report)
+
+    def test_state_failover_is_reported_without_mislabeling_or_modifying_healthy_archives(self):
+        self.archive("healthy.rar")
+        self.record("healthy.rar")
+        self.state_path.write_text("{broken", encoding="utf-8")
+        before = directory_snapshot(self.destination)
+        result, report = self.status()
+        self.assertEqual(1, result)
+        self.assertIn("[STATE_RECOVERED]", report)
+        self.assertIn("[STATE_COPY_INVALID]", report)
+        self.assertNotIn("UNTRACKED", report)
+        self.assertIn("Problem archives: 0", report)
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_missing_or_damaged_duplicate_is_reported_without_writing(self):
+        self.archive("healthy.rar")
+        self.record("healthy.rar")
+        backup = ArcTree.state_backup_path(self.state_path)
+        for contents, expected in ((None, "STATE_COPY_MISSING"), ("{broken", "STATE_COPY_INVALID")):
+            with self.subTest(contents=contents):
+                if contents is None:
+                    backup.unlink()
+                else:
+                    backup.write_text(contents, encoding="utf-8")
+                before = directory_snapshot(self.destination)
+                result, report = self.status()
+                self.assertEqual(1, result)
+                self.assertIn(f"[{expected}]", report)
+                self.assertNotIn("STATE_RECOVERED", report)
+                self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_missing_changed_extra_and_pending_are_reported_but_healthy_archives_are_hidden(self) -> None:
+        for name in ("healthy.rar", "changed.rar", "missing.rar", "pending.rar"):
+            self.archive(name)
+            self.record(name, pending=name == "pending.rar")
+        (self.destination / "changed.rar").write_bytes(b"changed archive data")
+        (self.destination / "missing.rar").unlink()
+        for name in ("split.zip", "split.z01"):
+            self.archive(name)
+        self.record("split.zip", "split.zip", "split.z01")
+        (self.destination / "split.z01").unlink()
+        self.archive("split.z02")
+        result, report = self.status()
+        self.assertEqual(1, result)
+        self.assertNotIn("healthy.rar", report)
+        for code in ("CHANGED", "MISSING", "PENDING", "EXTRA"):
+            self.assertIn(code, report)
+        self.assertNotIn("UNTRACKED", report)
+        self.assertIn("Missing recorded files: split.z01", report)
+        self.assertIn("Unrecorded archive files: split.z02", report)
+        self.assertIn("Problem archives: 4", report)
+
+    def test_metadata_report_needs_no_sources_or_archiver_and_can_be_saved_as_utf8(self) -> None:
+        self.archive("\u0430\u0440\u0445\u0438\u0432.rar")
+        report_path = self.destination / "report.txt"
+        with patch("ArcTree.resolve_executable") as resolve, patch("ArcTree.subprocess.run") as launch, patch.object(Path, "walk") as walk:
+            result, report = self.status("--report", str(report_path))
+        self.assertEqual(1, result)
+        self.assertEqual(report, report_path.read_text(encoding="utf-8"))
+        self.assertIn("\u0430\u0440\u0445\u0438\u0432.rar", report)
+        resolve.assert_not_called()
+        launch.assert_not_called()
+        walk.assert_not_called()
+
+    def test_corrupt_state_is_an_error_and_does_not_mislabel_archives_untracked(self) -> None:
+        self.archive("safe.rar")
+        invalid_metadata = {"version": 1, "sources": {"Source": {".": {
+            "archive": "safe.rar", "artifacts": {"safe.rar": {"size": "wrong", "mtime_ns": 1}},
+        }}}}
+        for contents in ("{", json.dumps(invalid_metadata)):
+            with self.subTest(contents=contents):
+                self.state_path.write_text(contents, encoding="utf-8")
+                report_path = self.destination / "report.txt"
+                output = StringIO()
+                errors = StringIO()
+                with redirect_stdout(output), redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                    ArcTree.main(["status", str(self.destination), "--report", str(report_path)])
+                self.assertEqual(108, raised.exception.code)
+                self.assertEqual("", output.getvalue())
+                self.assertIn("Cannot inspect backup state", errors.getvalue())
+                self.assertFalse(report_path.exists())
+                self.assertEqual(b"archive", (self.destination / "safe.rar").read_bytes())
+
+    def test_report_cannot_overwrite_state_or_tracked_custom_archive(self) -> None:
+        self.archive("healthy.arc")
+        self.record("healthy.arc")
+        self.archive("healthy.arc.001")
+        for path in (self.state_path, ArcTree.state_backup_path(self.state_path),
+                     self.destination / "healthy.arc", self.destination / "healthy.arc.001", self.destination / "new.zip"):
+            original = path.read_bytes() if path.exists() else None
+            with self.subTest(path=path), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                ArcTree.main(["status", str(self.destination), "--report", str(path)])
+            self.assertEqual(101, raised.exception.code)
+            self.assertEqual(original, path.read_bytes() if path.exists() else None)
+
+    def test_fft_tolerates_only_small_archive_timestamp_rounding(self) -> None:
+        import os
+        path = self.archive("rounded.rar")
+        self.record("rounded.rar")
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_999_999_999))
+        self.assertEqual(1, self.status()[0])
+        self.assertEqual(0, self.status("--fft")[0])
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        self.assertEqual(1, self.status("--fft")[0])
+
+    def test_lock_and_conflicting_records_are_visible_and_never_removed(self) -> None:
+        path = self.archive("conflict.rar")
+        self.record(path.name, scope="First")
+        self.record(path.name, scope="Second")
+        lock = self.destination / ".arctree-state.lock"
+        lock.write_text("pid=123")
+        result, report = self.status()
+        self.assertEqual(1, result)
+        self.assertIn("[LOCK_PRESENT]", report)
+        self.assertIn("[CONFLICT]", report)
+        self.assertEqual("pid=123", lock.read_text())
+
+    def test_custom_untracked_format_and_unreadable_archive_are_reported(self) -> None:
+        path = self.archive("unreadable.rar")
+        self.archive("custom.pkg")
+        custom = replace(self.archivers["rar"], name="custom", extension="pkg")
+        real_stat = Path.stat
+        def fail_stat(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError("access denied")
+            return real_stat(candidate, *args, **kwargs)
+        with patch.object(Path, "stat", fail_stat):
+            problems = ArcTree.collect_archive_problems(self.destination, {"custom": custom})
+        self.assertEqual({"unreadable.rar", "custom.pkg"}, {problem.name for problem in problems})
+        unreadable = next(problem for problem in problems if problem.name == "unreadable.rar")
+        self.assertIn("UNREADABLE", {code for code, _ in unreadable.issues})
+
+
+class StoreOnlyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "Source"
+        self.destination = self.root / "Backup"
+        self.source.mkdir()
+        self.destination.mkdir()
+        (self.source / "data.jpg").write_text("data", encoding="utf-8")
+
+    def run_main(self, *options: str, source_specification: str | None = None):
+        def archive(command, **kwargs):
+            Path(command[-2]).write_text("archive", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        stderr = StringIO()
+        stdout = StringIO()
+        with (
+            patch("ArcTree.resolve_executable", return_value=Path(sys.executable)),
+            patch("ArcTree.subprocess.run", side_effect=archive) as launch,
+            redirect_stderr(stderr),
+            redirect_stdout(stdout),
+        ):
+            result = ArcTree.main(["backup",
+                source_specification or str(self.source), str(self.destination), *options,
+            ])
+        return result, [call.args[0] for call in launch.call_args_list], stderr.getvalue(), stdout.getvalue()
+
+    def test_rar_passes_list_as_one_argument_for_both_cli_spellings(self) -> None:
+        for option in ("--store-only", "-store-only"):
+            for file_types in ("jpg;mov;mp3;mp4;rar;zip;7z", "*.jpg;*.mp4;*.zip"):
+                with self.subTest(option=option, file_types=file_types):
+                    result, commands, stderr, stdout = self.run_main(option, file_types)
+                    self.assertEqual(0, result)
+                    self.assertEqual("", stderr)
+                    self.assertEqual(1, len(commands))
+                    self.assertEqual("-ms" + file_types, commands[0][-3])
+                    self.assertIn("-m5", commands[0])
+                    self.assertIn("-ms" + file_types, stdout)
+
+    def test_unsupported_archiver_warns_once_for_multiple_sources(self) -> None:
+        other = self.root / "Other"
+        other.mkdir()
+        (other / "data.txt").touch()
+        sources = self.root / "sources.lst"
+        sources.write_text(f"{self.source}\n{other}\n", encoding="utf-8")
+        configs = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)
+        for archiver in ("zip", "7z"):
+            with self.subTest(archiver=archiver):
+                result, commands, stderr, _ = self.run_main(
+                    "--archiver", archiver, "--store-only", "jpg;zip",
+                    source_specification=f"@{sources}",
+                )
+                self.assertEqual(0, result)
+                self.assertEqual(2, len(commands))
+                self.assertEqual(1, stderr.count("Warning:"))
+                self.assertIn(f'archiver "{archiver}"', stderr)
+                self.assertIn("option ignored", stderr)
+                for command in commands:
+                    self.assertEqual(list(configs[archiver].arguments), command[1:-2])
+
+    def test_no_option_keeps_existing_command_and_silence(self) -> None:
+        configs = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)
+        for archiver in configs:
+            with self.subTest(archiver=archiver):
+                result, commands, stderr, _ = self.run_main("--archiver", archiver)
+                self.assertEqual(0, result)
+                self.assertEqual("", stderr)
+                self.assertEqual(list(configs[archiver].arguments), commands[0][1:-2])
+
+    def test_empty_list_is_rejected_before_archiving(self) -> None:
+        for file_types in ("", "  "):
+            with self.subTest(file_types=file_types), patch("ArcTree.run_backup") as backup:
+                with self.assertRaises(SystemExit) as raised, redirect_stderr(StringIO()):
+                    self.run_main("--store-only", file_types)
+                self.assertEqual(ArcTree.ExitCode.INVALID_ARGUMENTS, raised.exception.code)
+                backup.assert_not_called()
+
+    def test_custom_prefix_from_configuration(self) -> None:
+        config = json.loads(json.dumps(ArcTree.DEFAULT_CONFIG))
+        custom = config["archivers"]["rar"]
+        custom["store_only"] = "--store="
+        config["archivers"] = {"custom": custom}
+        config_path = self.root / "custom.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        result, commands, stderr, _ = self.run_main(
+            "--config", str(config_path), "--archiver", "custom",
+            "--store-only", "*.jpg *.zip",
+        )
+        self.assertEqual(0, result)
+        self.assertEqual("", stderr)
+        self.assertEqual("--store=*.jpg *.zip", commands[0][-3])
+
+    def test_incremental_list_changes_rebuild_and_repeats_skip(self) -> None:
+        for file_types in (None, "jpg;zip", "mp4;rar", None):
+            options = ["--incremental"]
+            if file_types is not None:
+                options.extend(("--store-only", file_types))
+            with self.subTest(file_types=file_types):
+                result, commands, stderr, stdout = self.run_main(*options)
+                self.assertEqual(0, result)
+                self.assertEqual("", stderr)
+                self.assertEqual(1, len(commands))
+                self.assertIn("Rebuild:", stdout)
+                if file_types is not None:
+                    self.assertEqual("-ms" + file_types, commands[0][-3])
+                result, commands, _, _ = self.run_main(*options)
+                self.assertEqual(0, result)
+                self.assertEqual([], commands)
+
+    def test_incremental_unsupported_list_does_not_force_rebuild(self) -> None:
+        self.assertEqual(0, self.run_main("--archiver", "7z", "--incremental")[0])
+        result, commands, stderr, _ = self.run_main(
+            "--archiver", "7z", "--incremental", "--store-only", "jpg;zip",
+        )
+        self.assertEqual(0, result)
+        self.assertEqual([], commands)
+        self.assertIn("Warning:", stderr)
+
+
+class GroupingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "Source"
+        self.destination = self.root / "Backup"
+        self.source.mkdir()
+        self.destination.mkdir()
+        self.archiver = ArcTree.ArchiverConfig(
+            "fake", sys.executable, "arc", ("normal",), "*", None, {},
+            store_only="-ms", recursive_arguments=("tree",),
+        )
+
+    def write(self, relative: str, data: str = "x") -> Path:
+        path = self.source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data, encoding="utf-8")
+        return path
+
+    def jobs(self, size: int, depth: int = 0, rules=()):
+        return [job for job, _ in ArcTree.iter_archive_jobs(
+            self.source, self.destination, self.archiver, use_slash=False,
+            ignore_rules=rules, group_size=size, group_depth=depth,
+        ) if job is not None]
+
+    def fake_run(self, command, *, cwd, check):
+        archive_index = next(index for index, value in enumerate(command) if value.endswith(".arc"))
+        archive = Path(command[archive_index])
+        data = json.loads(archive.read_text(encoding="utf-8")) if archive.exists() else {}
+        specs = command[archive_index + 1:]
+        if specs[0].startswith("@"):
+            specs = Path(specs[0][1:]).read_text(encoding="utf-8-sig").splitlines()
+        for spec in specs:
+            for path in Path(cwd).glob(spec.removeprefix(".\\").replace("\\", "/")):
+                if path.is_file():
+                    data[path.relative_to(cwd).as_posix()] = path.read_text(encoding="utf-8")
+        archive.write_text(json.dumps(data), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    def backup(self, **options):
+        with redirect_stdout(StringIO()), patch("ArcTree.subprocess.run", side_effect=self.fake_run):
+            return ArcTree.run_incremental_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"], **options,
+            )
+
+    def test_depth_and_size_boundaries_choose_disjoint_highest_subtrees(self) -> None:
+        self.write("one/two/three/direct.txt")
+        leaf = self.write("one/two/three/four/leaf/data.txt", "x" * 100)
+        exact = self.jobs(100, 3)
+        self.assertFalse(any(job.recursive for job in exact))
+        grouped = self.jobs(101, 3)
+        self.assertEqual(2, len(grouped))
+        self.assertFalse(grouped[0].recursive)
+        self.assertEqual(self.source / "one/two/three/four", grouped[1].directory)
+        self.assertTrue(grouped[1].recursive)
+        self.assertEqual((ArcTree.windows_file_spec(self.source.parent, leaf.parent, leaf.name),), grouped[1].file_specs)
+        self.assertEqual({"leaf/data.txt"}, ArcTree.file_snapshot(
+            grouped[1], self.archiver, (), self.source, hashes=True).keys())
+
+    def test_excluded_and_unmatched_files_do_not_inflate_group_size_or_enter_archive(self) -> None:
+        self.write("Small/keep.txt")
+        self.write("Small/Child/keep.txt")
+        self.write("Small/Child/drop.tmp", "x" * 100)
+        self.write("Small/cache/secret.txt", "x" * 100)
+        self.write("Small/.tmp.driveupload/secret.txt", "x" * 100)
+        self.write("Small/Junk/thumbs.db", "x" * 100)
+        rules_path = self.root / "rules.ignore"
+        rules_path.write_text("cache/\n*.tmp\n", encoding="utf-8")
+        rules = ArcTree.load_ignore_rules(rules_path)
+        self.archiver = replace(self.archiver, file_mask="*.txt")
+        jobs = self.jobs(3, rules=rules)
+        self.assertEqual(1, len(jobs))
+        self.assertTrue(jobs[0].recursive)
+        self.assertEqual({"keep.txt", "Child/keep.txt"}, ArcTree.file_snapshot(
+            jobs[0], self.archiver, rules, self.source, hashes=False).keys())
+        self.assertEqual(0, self.backup(group_size=3, ignore_rules=rules))
+        data = json.loads((self.destination / "[Source][Small].arc").read_text())
+        self.assertEqual({"Source/Small/keep.txt", "Source/Small/Child/keep.txt"}, data.keys())
+
+    def test_zero_byte_files_can_group_under_an_empty_parent(self) -> None:
+        self.write("EmptyParent/Child/zero.txt", "")
+        jobs = self.jobs(1)
+        self.assertEqual(1, len(jobs))
+        self.assertEqual(self.source / "EmptyParent", jobs[0].directory)
+        self.assertTrue(jobs[0].recursive)
+
+    def test_large_unicode_file_list_stays_out_of_command_line_and_is_cleaned_on_failure(self) -> None:
+        specs = tuple(f".\\Source\\Group\\\u0442\u0435\u0441\u0442 space {index:05d}.txt" for index in range(2000))
+        job = ArcTree.ArchiveJob(self.source, self.destination / "test.arc", "*", specs, recursive=True)
+        with self.assertRaisesRegex(RuntimeError, "archiver failure"):
+            with ArcTree.prepared_command(Path(sys.executable), self.archiver, job) as command:
+                self.assertLess(len(subprocess.list2cmdline(command)), 1000)
+                file_list = Path(command[-1][1:])
+                self.assertTrue(file_list.read_bytes().startswith(specs[0].encode("utf-8")))
+                self.assertEqual(specs, tuple(file_list.read_text(encoding="utf-8-sig").splitlines()))
+                self.assertFalse(file_list.is_relative_to(self.source))
+                raise RuntimeError("archiver failure")
+        self.assertFalse(file_list.exists())
+
+    def test_merge_split_and_deletion_remove_only_obsolete_owned_archives(self) -> None:
+        self.write("Small/a.txt")
+        child = self.write("Small/Nested/b.txt")
+        parent_archive = self.destination / "[Source][Small].arc"
+        child_archive = self.destination / "[Source][Small][Nested].arc"
+        unrelated = self.destination / "unrelated.arc"
+        unrelated.write_text("keep")
+        self.assertEqual(0, self.backup())
+        self.assertTrue(child_archive.exists())
+        self.assertEqual(0, self.backup(group_size=3))
+        self.assertFalse(child_archive.exists())
+        self.assertEqual(2, len(json.loads(parent_archive.read_text())))
+        with patch("ArcTree.subprocess.run") as launch, redirect_stdout(StringIO()):
+            self.assertEqual(0, ArcTree.run_incremental_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"], group_size=3))
+        launch.assert_not_called()
+        child.write_text("larger")
+        self.assertEqual(0, self.backup(group_size=3))
+        self.assertTrue(child_archive.exists())
+        self.assertEqual({"Source/Small/a.txt"}, json.loads(parent_archive.read_text()).keys())
+        child.write_text("x")
+        self.assertEqual(0, self.backup(group_size=3))
+        child.unlink()
+        self.assertEqual(0, self.backup(group_size=3))
+        self.assertEqual({"Source/Small/a.txt"}, json.loads(parent_archive.read_text()).keys())
+        self.assertEqual("keep", unrelated.read_text())
+
+    def test_failed_merge_retains_both_previous_archives(self) -> None:
+        self.write("Small/a.txt")
+        self.write("Small/Nested/b.txt")
+        self.assertEqual(0, self.backup())
+        previous = {path: path.read_bytes() for path in self.destination.glob("*.arc")}
+        with patch("ArcTree.subprocess.run", return_value=subprocess.CompletedProcess([], 2)), redirect_stdout(StringIO()):
+            self.assertEqual(2, ArcTree.run_incremental_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"], group_size=3))
+        self.assertEqual(previous, {path: path.read_bytes() for path in self.destination.glob("*.arc")})
+        self.assertEqual(0, self.backup(group_size=3))
+        self.assertEqual(1, len(list(self.destination.glob("*.arc"))))
+
+    def test_dry_run_previews_merge_and_split_without_file_lists_or_state_changes(self) -> None:
+        self.write("Small/a.txt")
+        self.write("Small/Nested/b.txt")
+        self.assertEqual(0, self.backup())
+        parent = self.destination / "[Source][Small].arc"
+        child = self.destination / "[Source][Small][Nested].arc"
+        for size, expected in ((3, (("REBUILD", parent), ("REMOVE", child))),
+                               (1, (("REBUILD", parent), ("CREATE", child)))):
+            before = directory_snapshot(self.destination)
+            output = StringIO()
+            with redirect_stdout(output), patch("ArcTree.subprocess.run") as launch, \
+                    patch("ArcTree.prepared_command", side_effect=AssertionError("file list during dry run")), \
+                    patch("ArcTree.create_work_directory", side_effect=AssertionError("staging during dry run")), \
+                    patch("ArcTree.save_backup_state", side_effect=AssertionError("checkpoint during dry run")):
+                self.assertEqual(0, ArcTree.run_incremental_backup(
+                    self.source, self.destination, self.archiver, Path(sys.executable),
+                    use_slash=False, invocation=["ArcTree.py"], group_size=size, dry_run=True))
+            launch.assert_not_called()
+            self.assertEqual(before, directory_snapshot(self.destination))
+            for action, path in expected:
+                self.assertIn(f'[{action}] "{path}"', output.getvalue())
+            if size == 3:
+                self.assertIn("whole subtree (2 files)", output.getvalue())
+                self.assertEqual(0, self.backup(group_size=size))
+
+    def test_nested_changes_during_grouping_keep_previous_archive(self) -> None:
+        self.write("Small/a.txt")
+        nested = self.write("Small/Nested/b.txt")
+        self.assertEqual(0, self.backup(group_size=1000))
+        archive = self.destination / "[Source][Small].arc"
+        old = archive.read_bytes()
+        nested.write_text("before")
+        def mutate(command, **kwargs):
+            result = self.fake_run(command, **kwargs)
+            nested.write_text("after")
+            return result
+        with patch("ArcTree.subprocess.run", side_effect=mutate), redirect_stdout(StringIO()):
+            self.assertEqual(109, ArcTree.run_incremental_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"], group_size=1000))
+        self.assertEqual(old, archive.read_bytes())
+
+    def test_cli_size_units_depth_and_implicit_incremental_mode(self) -> None:
+        self.write("Small/Child/keep.txt")
+        for value, expected in (("100MB", 100_000_000), ("100MiB", 104_857_600), ("123", 123)):
+            with self.subTest(value=value):
+                self.assertEqual(expected, ArcTree.archive_size(value))
+        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_incremental_backup", return_value=0) as backup:
+            self.assertEqual(0, ArcTree.main(["backup", str(self.source), str(self.destination),
+                "--archiver", "fake", "--group-size", "100MB", "--group-depth", "3", "--store-only", "jpg;zip"]))
+        self.assertEqual(100_000_000, backup.call_args.kwargs["group_size"])
+        self.assertEqual(3, backup.call_args.kwargs["group_depth"])
+        self.assertIn("-msjpg;zip", backup.call_args.args[2].recursive_arguments)
+        for options in (("--group-depth", "3"), ("--group-size", "100MB", "--group-depth", "-1")):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                ArcTree.main(["backup", str(self.source), str(self.destination), *options])
+            self.assertEqual(101, raised.exception.code)
+
+    def test_missing_recursive_configuration_rejects_grouping_before_launch(self) -> None:
+        self.archiver = replace(self.archiver, recursive_arguments=None)
+        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), patch("ArcTree.subprocess.run") as launch, redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+            ArcTree.main(["backup", str(self.source), str(self.destination), "--archiver", "fake", "--group-size", "100MB"])
+        self.assertEqual(101, raised.exception.code)
+        launch.assert_not_called()
 
 
 class PathAndNamingTests(unittest.TestCase):
@@ -302,7 +911,7 @@ class SourceListTests(unittest.TestCase):
                 redirect_stdout(StringIO()),
                 patch("sys.stderr", StringIO()),
             ):
-                ArcTree.main([f"@{source_list}", str(destination)])
+                ArcTree.main(["backup", f"@{source_list}", str(destination)])
 
             self.assertEqual(ArcTree.ExitCode.INVALID_ARGUMENTS, context.exception.code)
             resolve_executable.assert_not_called()
@@ -328,7 +937,7 @@ class SourceListTests(unittest.TestCase):
                 patch("ArcTree.run_backup", side_effect=[0, 7]) as run_backup,
                 redirect_stdout(StringIO()),
             ):
-                return_code = ArcTree.main([f"@{source_list}", str(destination)])
+                return_code = ArcTree.main(["backup", f"@{source_list}", str(destination)])
 
             self.assertEqual(7, return_code)
             self.assertEqual(2, run_backup.call_count)
@@ -415,12 +1024,84 @@ class TimestampComparisonTests(unittest.TestCase):
                 self.assertFalse(ArcTree.snapshots_match(before, after, fft=True))
 
 
+class WorkDirectoryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows ACL inheritance")
+    def test_staging_lists_and_published_volumes_inherit_destination_permissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # Give the fixture an inheritable ACL like a real backup destination;
+            # TemporaryDirectory itself installs the private ACL being regressed.
+            subprocess.run(["icacls", str(root), "/reset"], check=True, capture_output=True)
+            destination = root / "Backup"
+            destination.mkdir()
+            staging = ArcTree.create_work_directory(destination, prefix=".arctree-work-")
+            rollback = staging / "previous"
+            rollback.mkdir()
+            for name in ("test.part1.rar", "test.part2.rar"):
+                (staging / name).write_bytes(b"archive")
+            archiver = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"]
+            job = ArcTree.ArchiveJob(root, staging / "test.rar", "*", (".\\file.txt",), recursive=True)
+            with ArcTree.prepared_command(Path(sys.executable), archiver, job) as command:
+                file_list = Path(command[-1][1:])
+                ArcTree.promote_archive(job.archive_path, destination / "test.rar", rollback)
+                state_path = destination / ".arctree-state.json"
+                ArcTree.save_backup_state(state_path, {"version": 1, "sources": {}})
+                paths = [staging, rollback, file_list.parent, file_list, state_path, ArcTree.state_backup_path(state_path),
+                         destination / "test.part1.rar", destination / "test.part2.rar"]
+                literals = ",".join("'" + str(path).replace("'", "''") + "'" for path in paths)
+                script = (
+                    "$ErrorActionPreference = 'Stop'; "
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                    f"$taskResults = foreach ($taskPath in @({literals})) {{ "
+                    "$taskAcl = if ([System.IO.Directory]::Exists($taskPath)) { "
+                    "[System.IO.Directory]::GetAccessControl($taskPath) } else { "
+                    "[System.IO.File]::GetAccessControl($taskPath) }; "
+                    "[PSCustomObject]@{ path=$taskPath; protected=$taskAcl.AreAccessRulesProtected; "
+                    "inherited=@($taskAcl.GetAccessRules($true, $true, "
+                    "[System.Security.Principal.SecurityIdentifier]) | "
+                    "ForEach-Object { $_.IsInherited }) } }; "
+                    "ConvertTo-Json -InputObject @($taskResults) -Compress"
+                )
+                encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+                result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
+                                         "-EncodedCommand", encoded], check=True,
+                                        capture_output=True, encoding="utf-8", timeout=30)
+                permissions = json.loads(result.stdout)
+                self.assertEqual(len(paths), len(permissions))
+                for value in permissions:
+                    with self.subTest(path=value["path"]):
+                        self.assertFalse(value["protected"])
+                        self.assertTrue(value["inherited"])
+                        self.assertTrue(all(value["inherited"]))
+            self.assertFalse(file_list.parent.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows work directory names")
+    def test_name_collision_keeps_the_existing_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first_id, second_id = ArcTree.uuid.uuid4(), ArcTree.uuid.uuid4()
+            first = root / f".arctree-work-{first_id.hex}"
+            first.mkdir()
+            marker = first / "keep.txt"
+            marker.write_text("keep", encoding="utf-8")
+            with patch("ArcTree.uuid.uuid4", side_effect=[first_id, second_id]):
+                created = ArcTree.create_work_directory(root, prefix=".arctree-work-")
+            self.assertEqual(root / f".arctree-work-{second_id.hex}", created)
+            self.assertEqual("keep", marker.read_text(encoding="utf-8"))
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX private work directories")
+    def test_posix_work_directory_remains_private(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            created = ArcTree.create_work_directory(Path(temporary), prefix=".arctree-work-")
+            self.assertEqual(0o700, created.stat().st_mode & 0o777)
+
+
 class StateWriteTests(unittest.TestCase):
     def test_transient_windows_locks_are_retried(self):
         for code in (32, 33):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "state.json"
-                path.write_text("old", encoding="utf-8")
+                path.write_text('{"version": 1, "sources": {}}', encoding="utf-8")
                 error = OSError("locked")
                 error.winerror = code
                 real_replace = Path.replace
@@ -434,24 +1115,26 @@ class StateWriteTests(unittest.TestCase):
                     return real_replace(source, destination)
 
                 with patch.object(Path, "replace", briefly_locked), patch("ArcTree.time.sleep") as sleep:
-                    ArcTree.save_backup_state(path, {"version": 1})
-                self.assertEqual(3, attempts)
+                    ArcTree.save_backup_state(path, {"version": 1, "sources": {}})
+                self.assertEqual(4, attempts)
                 self.assertEqual(2, sleep.call_count)
-                self.assertEqual({"version": 1}, json.loads(path.read_text()))
-                self.assertEqual([path], list(Path(directory).iterdir()))
+                self.assertEqual({}, ArcTree.load_backup_state(path)["sources"])
+                self.assertEqual(path.read_bytes(), ArcTree.state_backup_path(path).read_bytes())
+                self.assertEqual({path, ArcTree.state_backup_path(path)}, set(Path(directory).iterdir()))
 
     def test_persistent_lock_is_bounded_and_keeps_old_state(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
-            path.write_text("old", encoding="utf-8")
+            old = '{"version": 1, "sources": {}}'
+            path.write_text(old, encoding="utf-8")
             error = OSError("locked")
             error.winerror = 32
             with patch.object(Path, "replace", side_effect=error) as replace, patch("ArcTree.time.sleep") as sleep:
                 with self.assertRaises(OSError):
-                    ArcTree.save_backup_state(path, {"version": 1})
+                    ArcTree.save_backup_state(path, {"version": 1, "sources": {}})
             self.assertEqual(8, replace.call_count)
             self.assertEqual(7, sleep.call_count)
-            self.assertEqual("old", path.read_text())
+            self.assertEqual(old, path.read_text())
             self.assertEqual([path], list(Path(directory).iterdir()))
 
     def test_other_errors_are_not_retried(self):
@@ -459,6 +1142,115 @@ class StateWriteTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 ArcTree.replace_with_retry(Path("source"), Path("destination"))
         sleep.assert_not_called()
+
+
+class StateIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.path = self.root / ".arctree-state.json"
+        self.backup = ArcTree.state_backup_path(self.path)
+        self.state = {"version": 1, "sources": {"Source": {".": {
+            "archive": "safe.rar", "files": {}, "artifacts": {}, "pending": False}}}}
+        ArcTree.save_backup_state(self.path, self.state)
+
+    def test_both_copies_contain_the_same_independently_verifiable_snapshot(self):
+        self.assertEqual(self.path.read_bytes(), self.backup.read_bytes())
+        stored = json.loads(self.path.read_text(encoding="utf-8"))
+        digest = stored.pop("sha256")
+        canonical = json.dumps(stored, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":")).encode("utf-8")
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(), digest)
+        self.assertEqual(2, stored["version"])
+        self.assertEqual(1, stored["generation"])
+        self.assertEqual((), ArcTree.read_backup_state(self.path).issues)
+        self.state["sources"]["Source"]["."]["pending"] = True
+        ArcTree.save_backup_state(self.path, self.state)
+        self.assertEqual(2, ArcTree.load_backup_state(self.path)["generation"])
+        self.assertEqual(self.path.read_bytes(), self.backup.read_bytes())
+
+    def test_corrupt_or_missing_primary_uses_the_verified_copy_without_writing(self):
+        original = self.path.read_bytes()
+        altered = json.loads(original)
+        altered["sources"]["Source"]["."]["pending"] = True
+        downgraded = json.loads(original)
+        downgraded["version"] = 1
+        for corruption in (b"{truncated", b"\xff", json.dumps(altered).encode(),
+                           json.dumps(downgraded).encode(), None):
+            with self.subTest(corruption=corruption):
+                if corruption is None:
+                    self.path.unlink()
+                else:
+                    self.path.write_bytes(corruption)
+                before = directory_snapshot(self.root)
+                selected = ArcTree.read_backup_state(self.path)
+                self.assertFalse(selected.state["sources"]["Source"]["."]["pending"])
+                self.assertIn("STATE_RECOVERED", {code for code, _ in selected.issues})
+                self.assertEqual(before, directory_snapshot(self.root))
+                self.path.write_bytes(original)
+
+    def test_damaged_checksum_is_not_treated_as_absent_state(self):
+        stored = json.loads(self.path.read_text(encoding="utf-8"))
+        stored.pop("sha256")
+        self.path.write_text(json.dumps(stored), encoding="utf-8")
+        self.backup.write_text("{invalid", encoding="utf-8")
+        before = directory_snapshot(self.root)
+        with self.assertRaisesRegex(ValueError, "No valid backup state copy"):
+            ArcTree.load_backup_state(self.path)
+        self.assertEqual(before, directory_snapshot(self.root))
+
+    def test_interrupted_primary_replacement_keeps_the_newest_pending_checkpoint(self):
+        previous = self.path.read_bytes()
+        self.state["sources"]["Source"]["."]["pending"] = True
+        real_replace = Path.replace
+
+        def fail_primary(source, destination):
+            if destination == self.path:
+                raise PermissionError("primary in use")
+            return real_replace(source, destination)
+
+        with patch.object(Path, "replace", fail_primary), self.assertRaises(PermissionError):
+            ArcTree.save_backup_state(self.path, self.state)
+        self.assertEqual(previous, self.path.read_bytes())
+        selected = ArcTree.read_backup_state(self.path)
+        self.assertTrue(selected.state["sources"]["Source"]["."]["pending"])
+        self.assertEqual(2, selected.state["generation"])
+        self.assertIn("STATE_COPY_STALE", {code for code, _ in selected.issues})
+        self.assertEqual({self.path, self.backup}, set(self.root.iterdir()))
+        ArcTree.save_backup_state(self.path, selected.state)
+        self.assertEqual((), ArcTree.read_backup_state(self.path).issues)
+
+    def test_flush_failure_keeps_both_previous_copies_and_cleans_the_temporary_file(self):
+        previous = self.path.read_bytes()
+        with patch("ArcTree.os.fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            ArcTree.save_backup_state(self.path, self.state)
+        self.assertEqual(previous, self.path.read_bytes())
+        self.assertEqual(previous, self.backup.read_bytes())
+        self.assertEqual({self.path, self.backup}, set(self.root.iterdir()))
+
+    def test_valid_but_conflicting_copies_of_the_same_generation_are_rejected(self):
+        other = self.root / "other.json"
+        state = {"version": 1, "sources": {}}
+        ArcTree.save_backup_state(other, state)
+        self.backup.write_bytes(other.read_bytes())
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            ArcTree.read_backup_state(self.path)
+
+    def test_unreadable_primary_recovers_and_a_backup_marker_protects_the_mode(self):
+        real_read = Path.read_text
+
+        def deny_primary(path, *args, **kwargs):
+            if path == self.path:
+                raise PermissionError("denied")
+            return real_read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", deny_primary):
+            self.assertIn("STATE_RECOVERED", {code for code, _ in ArcTree.read_backup_state(self.path).issues})
+        self.path.unlink()
+        with self.assertRaises(ArcTree.ArcTreeError) as raised:
+            ArcTree.validate_backup_destination(self.root, incremental=False)
+        self.assertEqual(101, raised.exception.return_code)
 
 
 class IncrementalTests(unittest.TestCase):
@@ -493,6 +1285,393 @@ class IncrementalTests(unittest.TestCase):
     def contents(self):
         return json.loads(self.archive.read_text())
 
+    def test_legacy_state_is_upgraded_even_when_all_archives_are_skipped(self):
+        self.assertEqual(0, self.run_backup())
+        state_path = self.destination / ".arctree-state.json"
+        state = ArcTree.load_backup_state(state_path)
+        state_path.write_text(json.dumps({"version": 1, "sources": state["sources"]}), encoding="utf-8")
+        ArcTree.state_backup_path(state_path).unlink()
+        warnings = StringIO()
+        with redirect_stderr(warnings):
+            code, report = self.preview()
+        self.assertEqual(0, code)
+        self.assertIn("[SKIP]", report)
+        self.assertIn("STATE_UNPROTECTED", warnings.getvalue())
+        with redirect_stderr(StringIO()), patch("ArcTree.subprocess.run") as launch:
+            self.assertEqual(0, self.run_backup())
+        launch.assert_not_called()
+        self.assertEqual(2, ArcTree.load_backup_state(state_path)["version"])
+        self.assertEqual(state_path.read_bytes(), ArcTree.state_backup_path(state_path).read_bytes())
+        self.assertEqual((), ArcTree.read_backup_state(state_path).issues)
+
+    def test_corrupt_primary_is_read_only_in_dry_run_and_repaired_by_backup(self):
+        self.assertEqual(0, self.run_backup())
+        state_path = self.destination / ".arctree-state.json"
+        damaged = json.loads(state_path.read_text(encoding="utf-8"))
+        damaged["sources"] = {}
+        state_path.write_text(json.dumps(damaged), encoding="utf-8")
+        warnings = StringIO()
+        with redirect_stderr(warnings):
+            code, report = self.preview()
+        self.assertEqual(0, code)
+        self.assertIn("[SKIP]", report)
+        self.assertIn("SHA-256 mismatch", warnings.getvalue())
+        with redirect_stderr(StringIO()), patch("ArcTree.subprocess.run") as launch:
+            self.assertEqual(0, self.run_backup())
+        launch.assert_not_called()
+        self.assertEqual((), ArcTree.read_backup_state(state_path).issues)
+        self.assertEqual(state_path.read_bytes(), ArcTree.state_backup_path(state_path).read_bytes())
+
+    def test_pending_state_is_checked_and_duplicated_before_the_archiver_starts(self):
+        real_run = ArcTree.subprocess.run
+
+        def check_checkpoint(*args, **kwargs):
+            state_path = self.destination / ".arctree-state.json"
+            self.assertEqual(state_path.read_bytes(), ArcTree.state_backup_path(state_path).read_bytes())
+            snapshot = ArcTree.read_backup_state(state_path)
+            self.assertEqual((), snapshot.issues)
+            entry = next(iter(next(iter(snapshot.state["sources"].values())).values()))
+            self.assertTrue(entry["pending"])
+            return real_run(*args, **kwargs)
+
+        with patch("ArcTree.subprocess.run", check_checkpoint):
+            self.assertEqual(0, self.run_backup())
+
+    def test_unrecoverable_state_never_launches_archiver_or_deletes_archives(self):
+        self.assertEqual(0, self.run_backup())
+        state_path = self.destination / ".arctree-state.json"
+        for path in (state_path, ArcTree.state_backup_path(state_path)):
+            path.write_text("{corrupt", encoding="utf-8")
+        before = self.archive.read_bytes()
+        with patch("ArcTree.subprocess.run") as launch, self.assertRaises(ArcTree.ArcTreeError) as raised:
+            self.run_backup()
+        self.assertEqual(108, raised.exception.return_code)
+        launch.assert_not_called()
+        self.assertEqual(before, self.archive.read_bytes())
+        self.assertFalse((self.destination / ".arctree-state.lock").exists())
+        self.assertEqual([], list(self.destination.glob(".arctree-work-*")))
+
+    def test_failure_to_duplicate_pending_state_prevents_archiver_launch_and_forces_rebuild(self):
+        self.assertEqual(0, self.run_backup())
+        self.file.write_text("new data", encoding="utf-8")
+        state_path = self.destination / ".arctree-state.json"
+        real_replace = Path.replace
+
+        def fail_primary(source, destination):
+            if destination == state_path:
+                raise PermissionError("primary locked")
+            return real_replace(source, destination)
+
+        old_archive = self.archive.read_bytes()
+        with patch.object(Path, "replace", fail_primary), patch("ArcTree.subprocess.run") as launch, \
+                self.assertRaises(ArcTree.ArcTreeError) as raised:
+            self.run_backup()
+        self.assertEqual(108, raised.exception.return_code)
+        launch.assert_not_called()
+        self.assertEqual(old_archive, self.archive.read_bytes())
+        with redirect_stderr(StringIO()):
+            code, report = self.preview()
+        self.assertEqual(0, code)
+        self.assertIn("[REBUILD]", report)
+        self.assertIn("unfinished previous update", report)
+
+    def preview(self, *, runner=None, **options):
+        before = directory_snapshot(self.destination)
+        output = StringIO()
+        real_open = Path.open
+
+        def read_only(path, mode="r", *args, **kwargs):
+            if any(flag in mode for flag in "wax+"):
+                raise AssertionError(f"Write during dry run: {path} ({mode})")
+            return real_open(path, mode, *args, **kwargs)
+
+        try:
+            with redirect_stdout(output), patch.object(Path, "open", read_only), \
+                    patch("ArcTree.subprocess.run") as launch, \
+                    patch("ArcTree.create_work_directory", side_effect=AssertionError("staging during dry run")), \
+                    patch("ArcTree.save_backup_state", side_effect=AssertionError("checkpoint during dry run")), \
+                    patch.object(Path, "unlink", side_effect=AssertionError("deletion during dry run")):
+                code = runner() if runner else ArcTree.run_incremental_backup(
+                    self.source, self.destination, self.archiver, Path(sys.executable),
+                    use_slash=False, invocation=["ArcTree.py", "--dry-run"], dry_run=True, **options)
+        finally:
+            launch.assert_not_called()
+            self.assertEqual(before, directory_snapshot(self.destination))
+        return code, output.getvalue()
+
+    def test_dry_run_predicts_all_incremental_actions_and_preserves_untracked_archives(self):
+        for name in ("Skip", "Update", "Rebuild", "Missing", "Pending", "Removed"):
+            directory = self.source / name
+            directory.mkdir()
+            (directory / "data.txt").write_text("old", encoding="utf-8")
+        self.assertEqual(0, self.run_backup())
+        (self.source / "Update" / "added.txt").write_text("new", encoding="utf-8")
+        (self.source / "Rebuild" / "data.txt").rename(self.source / "Rebuild" / "renamed.txt")
+        (self.destination / "[Source][Missing].arc").unlink()
+        (self.source / "Removed" / "data.txt").unlink()
+        (self.source / "Removed").rmdir()
+        (self.source / "New").mkdir()
+        (self.source / "New" / "data.txt").write_text("new", encoding="utf-8")
+        state_path = self.destination / ".arctree-state.json"
+        state = ArcTree.load_backup_state(state_path)
+        next(iter(state["sources"].values()))["Pending"]["pending"] = True
+        ArcTree.save_backup_state(state_path, state)
+        untracked = self.destination / "untracked.arc"
+        untracked.write_bytes(b"keep")
+        code, output = self.preview()
+        self.assertEqual(0, code)
+        for action, name in (("SKIP", "Skip"), ("UPDATE", "Update"), ("REBUILD", "Rebuild"),
+                             ("CREATE", "Missing"), ("REBUILD", "Pending"), ("REMOVE", "Removed"),
+                             ("CREATE", "New")):
+            self.assertIn(f'[{action}] "{self.destination / f"[Source][{name}].arc"}"', output)
+        self.assertIn("unfinished previous update", output)
+        self.assertIn("added=1, changed=0, removed=0", output)
+        self.assertIn("CREATE=2, UPDATE=1, REBUILD=2, SKIP=2, REMOVE=1; RC=0", output)
+        self.assertNotIn(untracked.name, output)
+        real_run = subprocess.run
+        with patch("ArcTree.subprocess.run", wraps=real_run) as launch:
+            self.assertEqual(0, self.run_backup())
+        self.assertEqual(5, launch.call_count)
+        self.assertFalse((self.destination / "[Source][Removed].arc").exists())
+        self.assertEqual(b"keep", untracked.read_bytes())
+
+    def test_dry_run_without_state_and_without_selected_files_creates_nothing(self):
+        self.assertEqual([], list(self.destination.iterdir()))
+        code, output = self.preview()
+        self.assertEqual(0, code)
+        self.assertIn(f'[CREATE] "{self.archive}"', output)
+        self.file.unlink()
+        code, output = self.preview()
+        self.assertEqual(0, code)
+        self.assertIn("CREATE=0, UPDATE=0, REBUILD=0, SKIP=0, REMOVE=0; RC=0", output)
+
+    def test_normal_dry_run_previews_unmanaged_archives_without_enabling_state(self):
+        with redirect_stdout(StringIO()):
+            self.assertEqual(0, ArcTree.run_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"]))
+        self.assertFalse((self.destination / ".arctree-state.json").exists())
+        code, output = self.preview(runner=lambda: ArcTree.run_backup(
+            self.source, self.destination, self.archiver, Path(sys.executable),
+            use_slash=False, invocation=["ArcTree.py"], dry_run=True))
+        self.assertEqual(0, code)
+        self.assertIn("dry run (normal)", output)
+        self.assertIn(f'[UPDATE] "{self.archive}"', output)
+        self.assertNotIn("[SKIP]", output)
+        self.file.unlink()
+        code, output = self.preview(runner=lambda: ArcTree.run_backup(
+            self.source, self.destination, self.archiver, Path(sys.executable),
+            use_slash=False, invocation=["ArcTree.py"], dry_run=True))
+        self.assertEqual(0, code)
+        self.assertIn("UPDATE=0", output)
+
+    def test_mode_guard_rejects_normal_backup_and_preview_without_any_writes(self):
+        self.assertEqual(0, self.run_backup())
+        self.file.write_text("changed source", encoding="utf-8")
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run), self.assertRaises(ArcTree.ArcTreeError) as raised:
+                self.preview(runner=lambda: ArcTree.run_backup(
+                    self.source, self.destination, self.archiver, Path(sys.executable),
+                    use_slash=False, invocation=["ArcTree.py"], dry_run=dry_run))
+            self.assertEqual(101, raised.exception.return_code)
+            self.assertIn("--incremental", str(raised.exception))
+
+    def test_mode_guard_applies_to_all_sources_and_formats_before_resolving_archiver(self):
+        self.assertEqual(0, self.run_backup())
+        other = self.root / "Other"
+        other.mkdir()
+        (other / "data.txt").write_text("other", encoding="utf-8")
+        sources = self.root / "sources.lst"
+        sources.write_text("Other\nSource\n", encoding="utf-8")
+        another_format = replace(self.archiver, extension="another")
+        for extra_options in ([], ["--dry-run"]):
+            with self.subTest(options=extra_options), \
+                    patch("ArcTree.load_archiver_configs", return_value={"fake": another_format}), \
+                    patch("ArcTree.resolve_executable", side_effect=AssertionError("mode must be checked first")), \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                self.preview(runner=lambda: ArcTree.main([
+                    "backup", f"@{sources}", str(self.destination), "--archiver", "fake", *extra_options]))
+            self.assertEqual(101, raised.exception.code)
+
+    def test_mode_guard_does_not_allow_empty_corrupt_or_unreadable_state_to_bypass_protection(self):
+        state_path = self.destination / ".arctree-state.json"
+        for contents in ('{"version": 1, "sources": {}}', "{invalid", ""):
+            state_path.write_text(contents, encoding="utf-8")
+            with self.subTest(contents=contents), \
+                    patch("ArcTree.load_backup_state", side_effect=AssertionError("mode check must not parse state")), \
+                    self.assertRaises(ArcTree.ArcTreeError) as raised:
+                self.preview(runner=lambda: ArcTree.run_backup(
+                    self.source, self.destination, self.archiver, Path(sys.executable),
+                    use_slash=False, invocation=["ArcTree.py"]))
+            self.assertEqual(101, raised.exception.return_code)
+        real_lstat = Path.lstat
+
+        def unreadable_marker(path, *args, **kwargs):
+            if path == state_path:
+                raise PermissionError("unreadable marker")
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(Path, "lstat", unreadable_marker), self.assertRaises(ArcTree.ArcTreeError) as raised:
+            self.preview(runner=lambda: ArcTree.run_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"], dry_run=True))
+        self.assertEqual(108, raised.exception.return_code)
+
+    def test_mode_guard_rechecks_state_after_acquiring_the_normal_backup_lock(self):
+        state_path = self.destination / ".arctree-state.json"
+        lock_path = self.destination / ".arctree-state.lock"
+        real_open = Path.open
+
+        def another_backup_finished(path, mode="r", *args, **kwargs):
+            if path == lock_path and mode == "x":
+                ArcTree.save_backup_state(state_path, {"version": 1, "sources": {}})
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", another_backup_finished), \
+                patch("ArcTree.subprocess.run") as launch, self.assertRaises(ArcTree.ArcTreeError) as raised:
+            ArcTree.run_backup(self.source, self.destination, self.archiver, Path(sys.executable),
+                               use_slash=False, invocation=["ArcTree.py"])
+        self.assertEqual(101, raised.exception.return_code)
+        launch.assert_not_called()
+        self.assertEqual({state_path, ArcTree.state_backup_path(state_path)}, set(self.destination.iterdir()))
+
+    def test_normal_backup_shares_the_lock_and_can_be_adopted_by_incremental_backup(self):
+        lock_path = self.destination / ".arctree-state.lock"
+        real_run = subprocess.run
+
+        def locked_launch(*args, **kwargs):
+            self.assertTrue(lock_path.is_file())
+            for runner in (ArcTree.run_backup, ArcTree.run_incremental_backup):
+                with self.assertRaises(ArcTree.ArcTreeError) as raised:
+                    runner(self.source, self.destination, self.archiver, Path(sys.executable),
+                           use_slash=False, invocation=["ArcTree.py"])
+                self.assertEqual(108, raised.exception.return_code)
+            self.assertTrue(lock_path.is_file())
+            return real_run(*args, **kwargs)
+
+        with redirect_stdout(StringIO()), patch("ArcTree.subprocess.run", side_effect=locked_launch):
+            self.assertEqual(0, ArcTree.run_backup(
+                self.source, self.destination, self.archiver, Path(sys.executable),
+                use_slash=False, invocation=["ArcTree.py"]))
+        self.assertFalse(lock_path.exists())
+        self.assertFalse((self.destination / ".arctree-state.json").exists())
+        self.assertEqual(0, self.run_backup())
+        self.assertTrue((self.destination / ".arctree-state.json").is_file())
+        with patch("ArcTree.subprocess.run") as launch:
+            self.assertEqual(0, self.run_backup())
+        launch.assert_not_called()
+
+    def test_mode_guard_preserves_an_existing_lock_when_state_does_not_exist(self):
+        lock = self.destination / ".arctree-state.lock"
+        lock.write_text("another backup", encoding="utf-8")
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run), self.assertRaises(ArcTree.ArcTreeError) as raised:
+                self.preview(runner=lambda: ArcTree.run_backup(
+                    self.source, self.destination, self.archiver, Path(sys.executable),
+                    use_slash=False, invocation=["ArcTree.py"], dry_run=dry_run))
+            self.assertEqual(108, raised.exception.return_code)
+
+    def test_dry_run_uses_hashes_fft_and_forced_rebuild_decisions(self):
+        import os
+        self.assertEqual(0, self.run_backup(verify_content=True))
+        original = self.file.stat()
+        self.file.write_text("other", encoding="utf-8")
+        os.utime(self.file, ns=(original.st_atime_ns, original.st_mtime_ns))
+        code, output = self.preview(verify_content=True)
+        self.assertEqual(0, code)
+        self.assertIn("[REBUILD]", output)
+        self.assertIn("changed=1", output)
+        self.assertEqual(0, self.run_backup())
+        for path in (self.file, self.archive):
+            value = path.stat()
+            os.utime(path, ns=(value.st_atime_ns, value.st_mtime_ns + 1_500_000_000))
+        for options, action in (({}, "REBUILD"), ({"fft": True}, "SKIP"),
+                                ({"fft": True, "rebuild": True}, "REBUILD")):
+            with self.subTest(options=options):
+                code, output = self.preview(**options)
+                self.assertEqual(0, code)
+                self.assertIn(f"[{action}]", output)
+
+    def test_dry_run_rejects_lock_invalid_state_and_ownership_conflicts_without_writes(self):
+        self.assertEqual(0, self.run_backup())
+        lock = self.destination / ".arctree-state.lock"
+        lock.write_text("another backup", encoding="utf-8")
+        with self.assertRaises(ArcTree.ArcTreeError) as raised:
+            self.preview()
+        self.assertEqual(108, raised.exception.return_code)
+        lock.unlink()
+        state_path = self.destination / ".arctree-state.json"
+        original = state_path.read_bytes()
+        state_path.write_text("{invalid", encoding="utf-8")
+        ArcTree.state_backup_path(state_path).write_text("{invalid", encoding="utf-8")
+        with self.assertRaises(ArcTree.ArcTreeError):
+            self.preview()
+        state_path.write_bytes(original)
+        ArcTree.state_backup_path(state_path).write_bytes(original)
+        state = ArcTree.load_backup_state(state_path)
+        state["sources"]["another scope"] = {".": {"archive": self.archive.name}}
+        ArcTree.save_backup_state(state_path, state)
+        with self.assertRaises(ArcTree.ArcTreeError):
+            self.preview()
+
+    def test_dry_run_refuses_obsolete_cleanup_if_source_changes_or_cannot_be_read(self):
+        self.assertEqual(0, self.run_backup())
+        self.file.unlink()
+        real_jobs = ArcTree.iter_archive_jobs
+        scans = 0
+
+        def change_source(*args, **kwargs):
+            nonlocal scans
+            scans += 1
+            if scans == 2:
+                # Model a file appearing after the inventory without modifying
+                # the read-only fixture through the patched file APIs.
+                return iter([(ArcTree.ArchiveJob(self.source, self.archive, "*"), "")])
+            return real_jobs(*args, **kwargs)
+
+        with patch("ArcTree.iter_archive_jobs", side_effect=change_source), \
+                patch("ArcTree.file_snapshot", return_value={"new.txt": {"size": 1, "mtime_ns": 1}}):
+            code, output = self.preview()
+        self.assertEqual(109, code)
+        self.assertNotIn("[REMOVE]", output)
+        with patch.object(Path, "walk", side_effect=PermissionError("unreadable subtree")), \
+                self.assertRaises(ArcTree.ArcTreeError):
+            self.preview()
+
+    def test_cli_dry_run_supports_source_lists_and_ignores_and_rejects_export(self):
+        extra = self.root / "Other"
+        extra.mkdir()
+        (extra / "file.txt").write_text("other", encoding="utf-8")
+        (self.source / "ignored.tmp").write_text("ignore", encoding="utf-8")
+        ignored = self.source / "Ignored"
+        ignored.mkdir()
+        (ignored / "file.txt").write_text("ignore", encoding="utf-8")
+        (self.source / ".arctreeignore").write_text("*.tmp\nIgnored/\n", encoding="utf-8")
+        source_list = self.root / "sources.lst"
+        source_list.write_text("Source\nOther\n", encoding="utf-8")
+        arguments = ["backup", f"@{source_list}", str(self.destination), "--archiver", "fake",
+                     "--square", "--incremental", "--dry-run"]
+        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), \
+                patch("ArcTree.resolve_executable", return_value=Path(sys.executable)):
+            code, output = self.preview(runner=lambda: ArcTree.main(arguments))
+        self.assertEqual(0, code)
+        self.assertIn(f'[CREATE] "{self.archive}"', output)
+        self.assertIn(f'[CREATE] "{self.destination / "[Other].arc"}"', output)
+        self.assertNotIn("[Source][Ignored].arc", output)
+        self.assertIn("1 file", output)
+        exported = self.root / "exported.json"
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+            self.preview(runner=lambda: ArcTree.main(["backup", "--dry-run", "--export-config", str(exported)]))
+        self.assertEqual(101, raised.exception.code)
+        self.assertFalse(exported.exists())
+        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), \
+                patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), \
+                patch.object(Path, "walk", side_effect=PermissionError("unreadable subtree")), \
+                redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+            self.preview(runner=lambda: ArcTree.main([
+                "backup", str(self.source), str(self.destination), "--archiver", "fake", "--dry-run"]))
+        self.assertEqual(108, raised.exception.code)
+
     def test_repeat_skips_archiver_and_preserves_archive(self):
         self.assertEqual(0, self.run_backup())
         stat = self.archive.stat()
@@ -500,6 +1679,22 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
         self.assertEqual(stat.st_mtime_ns, self.archive.stat().st_mtime_ns)
+
+    def test_status_reads_real_checkpoint_and_shows_only_untracked_archives(self):
+        self.assertEqual(0, self.run_backup())
+        state_path = self.destination / ".arctree-state.json"
+        state = state_path.read_bytes()
+        with redirect_stdout(StringIO()):
+            self.assertEqual(0, ArcTree.main(["status", str(self.destination)]))
+        legacy = self.destination / "legacy.arc"
+        legacy.write_bytes(b"old archive")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(1, ArcTree.main(["status", str(self.destination)]))
+        self.assertIn("[UNTRACKED]", output.getvalue())
+        self.assertIn("legacy.arc", output.getvalue())
+        self.assertNotIn(self.archive.name, output.getvalue())
+        self.assertEqual(state, state_path.read_bytes())
 
     def test_fft_skips_rounded_source_and_archive_without_resetting_state(self):
         import os
@@ -711,9 +1906,11 @@ class IncrementalTests(unittest.TestCase):
             self.run_backup()
 
     def test_cli_incremental_and_implicit_modes(self):
-        for option in ("--incremental", "--rebuild", "--verify-content", "--fft"):
+        self.assertEqual(0, self.run_backup())
+        for option in ("--incremental", "--rebuild", "--verify-content", "--fft", "--group-size"):
             with self.subTest(option=option), patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_incremental_backup", return_value=0) as backup:
-                self.assertEqual(0, ArcTree.main([str(self.source), str(self.destination), option]))
+                option_arguments = [option, "100MB"] if option == "--group-size" else [option]
+                self.assertEqual(0, ArcTree.main(["backup", str(self.source), str(self.destination), *option_arguments]))
                 backup.assert_called_once()
                 self.assertEqual(option == "--rebuild", backup.call_args.kwargs["rebuild"])
                 self.assertEqual(option == "--verify-content", backup.call_args.kwargs["verify_content"])

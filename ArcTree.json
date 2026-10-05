@@ -15,6 +15,16 @@
       ],
       "file_mask": "*.*",
       "nothing_to_do_code": 8,
+      "store_only": null,
+      "recursive_arguments": [
+        "-add=update",
+        "-span={volume_size_bytes}",
+        "-max",
+        "-deflate64",
+        "-silent=progress,banner",
+        "-UTF8",
+        "-path=current"
+      ],
       "exit_codes": {
         "1": "PkZipC finished with Warnings.",
         "2": "Ambiguous option or command specified.",
@@ -104,6 +114,14 @@
       ],
       "file_mask": "*.*",
       "nothing_to_do_code": 10,
+      "store_only": "-ms",
+      "recursive_arguments": [
+        "u",
+        "-m5",
+        "-v{volume_size_bytes}b",
+        "-r-",
+        "-scfl"
+      ],
       "exit_codes": {
         "1": "Non fatal error(s) occurred.",
         "2": "A fatal error occurred.",
@@ -134,6 +152,16 @@
       ],
       "file_mask": "*",
       "nothing_to_do_code": null,
+      "store_only": null,
+      "recursive_arguments": [
+        "u",
+        "-v{volume_size_bytes}b",
+        "-t7z",
+        "-r-",
+        "-mx9",
+        "-scsUTF-8",
+        "-spf"
+      ],
       "exit_codes": {
         "1": "Warning (Non fatal error(s)). For example, one or more files were locked by some other application, so they were not compressed.",
         "2": "Fatal error",
