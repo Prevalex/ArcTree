@@ -540,15 +540,16 @@ class ArchiveCleanupTests(unittest.TestCase):
         self.state["sources"].setdefault(scope, {})[name] = entry
         ArcTree.save_backup_state(self.state_path, self.state)
 
-    def cleanup(self, *, dry_run=False):
+    def cleanup(self, *, dry_run=False, force=False):
         output = StringIO()
         with redirect_stdout(output), patch("ArcTree.resolve_executable", side_effect=AssertionError("native tools are unnecessary")), \
                 patch("ArcTree.load_archiver_configs", side_effect=AssertionError("cleanup needs no config")), \
                 patch("ArcTree.run_archiver", side_effect=AssertionError("archiver launched")):
-            code = ArcTree.main(["archive", "cleanup", str(self.destination), "--unfinished", *( ["--dry-run"] if dry_run else [])])
+            code = ArcTree.main(["archive", "cleanup", str(self.destination), "--unfinished",
+                                 *(["--dry-run"] if dry_run else []), *(["--force"] if force else [])])
         return code, output.getvalue()
 
-    def preview(self):
+    def preview(self, *, force=False):
         before = directory_snapshot(self.destination)
         real_open = Path.open
 
@@ -562,7 +563,7 @@ class ArchiveCleanupTests(unittest.TestCase):
                 patch.object(Path, "rename", side_effect=AssertionError("file moved")), \
                 patch.object(Path, "unlink", side_effect=AssertionError("file deleted")), \
                 patch("ArcTree.save_backup_state", side_effect=AssertionError("state saved")):
-            result = self.cleanup(dry_run=True)
+            result = self.cleanup(dry_run=True, force=force)
         self.assertEqual(before, directory_snapshot(self.destination))
         return result
 
@@ -677,6 +678,99 @@ class ArchiveCleanupTests(unittest.TestCase):
         self.assertEqual(b"archive", archive.read_bytes())
         self.assertFalse(lock.exists())
         self.assertEqual([], list(self.destination.glob(ArcTree.QUARANTINE_PREFIX + "*")))
+
+    def test_stale_lock_error_explains_owner_reboot_and_the_recovery_command(self):
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text("pid=19376\n", encoding="utf-8")
+        errors = StringIO()
+        with patch("ArcTree.process_is_running", return_value=False), redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as raised:
+            self.cleanup()
+        self.assertEqual(108, raised.exception.code)
+        for detail in (str(lock), "PID=19376", "no longer running", "crash or reboot", "--force --dry-run"):
+            self.assertIn(detail, errors.getvalue())
+        self.assertEqual("pid=19376\n", lock.read_text(encoding="utf-8"))
+
+    def test_force_preview_preserves_legacy_stale_lock_and_actual_cleanup_reclaims_it(self):
+        self.record("missing.rar")
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text("pid=19376\n", encoding="utf-8")
+        with patch("ArcTree.process_is_running", return_value=False):
+            code, report = self.preview(force=True)
+            self.assertEqual(0, code)
+            self.assertIn("[UNLOCK] Would reclaim", report)
+            self.assertEqual(0, self.cleanup(force=True)[0])
+        self.assertFalse(lock.exists())
+        self.assertEqual({}, ArcTree.load_backup_state(self.state_path)["sources"]["Source"])
+
+    def test_force_never_overrides_a_running_owner_or_modifies_its_lock(self):
+        self.record("missing.rar")
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text(f"pid={ArcTree.os.getpid()}\nhost={ArcTree.socket.gethostname()}\n", encoding="utf-8")
+        before = directory_snapshot(self.destination)
+        for dry_run in (True, False):
+            errors = StringIO()
+            with self.subTest(dry_run=dry_run), redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+                self.cleanup(force=True, dry_run=dry_run)
+            self.assertEqual(108, raised.exception.code)
+            self.assertIn("Owner process is still running", errors.getvalue())
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_force_preserves_unverifiable_or_remote_owners(self):
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        remote_host = ArcTree.socket.gethostname() + "-another-host"
+        for contents in ("", "owner unknown", "pid=0\n", f"pid=19376\nhost={remote_host}\n", "pid=19376\n"):
+            lock.write_text(contents, encoding="utf-8")
+            before = directory_snapshot(self.destination)
+            with self.subTest(contents=contents), patch("ArcTree.process_is_running", side_effect=PermissionError("access denied")), \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                self.cleanup(force=True)
+            self.assertEqual(108, raised.exception.code)
+            self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_force_rechecks_the_owner_after_acquiring_the_operating_system_guard(self):
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text("pid=19376\n", encoding="utf-8")
+        before = directory_snapshot(self.destination)
+        with patch("ArcTree.process_is_running", side_effect=[False, True]), \
+                redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+            self.cleanup(force=True)
+        self.assertEqual(108, raised.exception.code)
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_force_cannot_take_a_stale_lock_already_held_by_another_recovery(self):
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text("pid=19376\n", encoding="utf-8")
+        before = directory_snapshot(self.destination)
+        errors = StringIO()
+        with lock.open("r+", encoding="utf-8") as holder, ArcTree.exclusive_backup_lock(holder), \
+                patch("ArcTree.process_is_running", return_value=False), redirect_stderr(errors), \
+                self.assertRaises(SystemExit) as raised:
+            self.cleanup(force=True)
+        self.assertEqual(108, raised.exception.code)
+        self.assertIn("active operating-system lock", errors.getvalue())
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_force_does_not_bypass_state_integrity_checks(self):
+        archive = self.archive("unfinished.rar")
+        self.record(archive.name)
+        for path in (self.state_path, ArcTree.state_backup_path(self.state_path)):
+            path.write_text("{corrupt", encoding="utf-8")
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text("pid=19376\n", encoding="utf-8")
+        with patch("ArcTree.process_is_running", return_value=False), redirect_stderr(StringIO()), \
+                self.assertRaises(SystemExit) as raised:
+            self.cleanup(force=True)
+        self.assertEqual(108, raised.exception.code)
+        self.assertEqual(b"archive", archive.read_bytes())
+        self.assertEqual([], list(self.destination.glob(ArcTree.QUARANTINE_PREFIX + "*")))
+        self.assertFalse(lock.exists())
+
+    def test_process_probe_detects_live_and_exited_processes_without_signalling_them(self):
+        self.assertTrue(ArcTree.process_is_running(ArcTree.os.getpid()))
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            child.wait()
+            self.assertFalse(ArcTree.process_is_running(child.pid))
 
     def test_conflicting_ownership_never_moves_archives_or_changes_records(self):
         archive = self.archive("shared.rar")

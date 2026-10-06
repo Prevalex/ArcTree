@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 import signal
+import socket
 import stat as stat_module
 import subprocess
 import sys
@@ -34,6 +35,7 @@ DEFAULT_ARCHIVER = "rar"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("ArcTree.json")
 STATE_FILENAME = ".arctree-state.json"
 STATE_BACKUP_FILENAME = STATE_FILENAME + ".bak"
+LOCK_FILENAME = ".arctree-state.lock"
 WORK_PREFIX = ".arctree-work-"
 QUARANTINE_PREFIX = ".arctree-quarantine-"
 # Built-in defaults; external JSON files replace this configuration in full.
@@ -1012,12 +1014,139 @@ def backup_marker_exists(path: Path) -> bool:
     return True
 
 
+def process_is_running(pid: int) -> bool:
+    """Probe a local PID without signalling it; an inaccessible process raises OSError."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    # os.kill(pid, 0) terminates the target on Windows rather than probing it.
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: no such PID
+            return False
+        raise ctypes.WinError(error)
+    try:
+        result = kernel.WaitForSingleObject(handle, 0)
+        if result not in (0, 258):  # WAIT_OBJECT_0, WAIT_TIMEOUT
+            raise ctypes.WinError(ctypes.get_last_error())
+        return result == 258
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@dataclass(frozen=True)
+class BackupLockInfo:
+    pid: int | None
+    host: str | None
+    running: bool | None
+    detail: str
+
+
+def inspect_backup_lock(path: Path, *, handle: TextIO | None = None) -> BackupLockInfo:
+    """Read legacy PID-only or PID/host metadata; uncertainty never proves a stale lock."""
+    pid, host = None, None
+    try:
+        value = path.lstat()
+        if (not stat_module.S_ISREG(value.st_mode)
+                or getattr(value, "st_file_attributes", 0) & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+            raise ValueError("lock path is not a regular file or is a link")
+        if handle is None:
+            with path.open(encoding="utf-8") as source:
+                contents = source.read(1024)
+        else:
+            opened = os.fstat(handle.fileno())
+            if (opened.st_dev, opened.st_ino) != (value.st_dev, value.st_ino):
+                raise ValueError("lock was replaced while opening it")
+            handle.seek(0)
+            contents = handle.read(1024)
+        after = path.lstat()
+        if (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError("lock changed while reading it")
+        lines = contents.splitlines()
+        fields = dict(line.split("=", 1) for line in lines)
+        if (len(contents) == 1024 or len(fields) != len(lines) or set(fields) - {"pid", "host"}
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", fields.get("pid", ""))):
+            raise ValueError("missing or invalid owner metadata")
+        pid = int(fields["pid"])
+        if pid > 0x7fffffff:
+            raise ValueError("invalid owner PID")
+        host = fields.get("host")
+        if host is not None and (not host or host.casefold() != socket.gethostname().casefold()):
+            return BackupLockInfo(pid, host, None, "Owner is on another or unknown host; local PID checks cannot verify it")
+        running = process_is_running(pid)
+        return BackupLockInfo(pid, host, running, "Owner process is still running" if running
+                              else "Owner process is no longer running; the lock is stale")
+    except (OSError, ValueError, UnicodeError) as error:
+        return BackupLockInfo(pid, host, None, f"Cannot verify the lock owner: {error}")
+
+
+def backup_lock_error(destination: Path, info: BackupLockInfo | None = None) -> ArcTreeError:
+    lock_path = destination / LOCK_FILENAME
+    info = info or inspect_backup_lock(lock_path)
+    owner = f"PID={info.pid}" if info.pid is not None else "PID unknown"
+    if info.host:
+        owner += f", host={info.host}"
+    return ArcTreeError(
+        f'Backup destination is locked: "{destination}"\n'
+        f'Lock file: "{lock_path}"; {owner}. {info.detail}.\n'
+        "A lock may remain after a crash or reboot. --force only reclaims a lock whose owner is confirmed absent; "
+        "running or unverifiable owners remain protected.\n"
+        f'To recover a stale lock, preview: ArcTree.py archive cleanup "{destination}" --unfinished --force --dry-run; '
+        "then repeat without --dry-run. If ownership cannot be verified, confirm that no backup or archiver "
+        "is running on the owning computer before manually removing this lock file.",
+        ExitCode.BACKUP_STATE_ERROR,
+    )
+
+
+@contextmanager
+def exclusive_backup_lock(handle: TextIO):
+    """Serialize forced takeovers on the same file; the OS releases this guard after a crash."""
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
+    try:
+        if os.name == "nt":
+            # Buffered metadata reads must not overlap Windows' mandatory byte lock.
+            handle.seek(1 << 20)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        raise ArcTreeError(f'Lock file is held by another operation: "{handle.name}". '
+                           f'--force cannot override an active operating-system lock: {error}',
+                           ExitCode.BACKUP_STATE_ERROR) from error
+    try:
+        handle.seek(0)
+        yield
+    finally:
+        if os.name == "nt":
+            handle.seek(1 << 20)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def validate_backup_destination(
-    destination: Path, *, incremental: bool, lock_owned: bool = False,
+    destination: Path, *, incremental: bool, lock_owned: bool = False, force: bool = False,
 ) -> None:
     """Require a compatible mode and reject a foreign lock without modifying either marker."""
-    if not lock_owned and backup_marker_exists(destination / ".arctree-state.lock"):
-        raise ArcTreeError(f'Backup destination is locked: "{destination}"', ExitCode.BACKUP_STATE_ERROR)
+    if not lock_owned and backup_marker_exists(destination / LOCK_FILENAME):
+        info = inspect_backup_lock(destination / LOCK_FILENAME)
+        if not force or info.running is not False:
+            raise backup_lock_error(destination, info)
     if not incremental and any(backup_marker_exists(destination / name)
                                for name in (STATE_FILENAME, STATE_BACKUP_FILENAME)):
         raise ArcTreeError(
@@ -1029,27 +1158,42 @@ def validate_backup_destination(
 
 
 @contextmanager
-def backup_session(destination: Path, *, incremental: bool, dry_run: bool):
+def backup_session(destination: Path, *, incremental: bool, dry_run: bool, force: bool = False):
     """Protect both backup modes with one lock; previews only inspect the destination."""
-    validate_backup_destination(destination, incremental=incremental)
+    validate_backup_destination(destination, incremental=incremental, force=force)
+    lock_path = destination / LOCK_FILENAME
     if dry_run:
+        if force and backup_marker_exists(lock_path):
+            print(f'[UNLOCK] Would reclaim stale lock: "{lock_path}"')
         yield
         return
-    lock_path = destination / ".arctree-state.lock"
+    recovering = force and backup_marker_exists(lock_path)
     try:
-        lock = lock_path.open("x", encoding="utf-8")
+        lock = lock_path.open("r+" if recovering else "x", encoding="utf-8")
+    except FileExistsError as error:
+        raise backup_lock_error(destination) from error
     except OSError as error:
         raise ArcTreeError(f'Cannot lock backup destination "{destination}": {error}',
                            ExitCode.BACKUP_STATE_ERROR) from error
+    owned = not recovering
     try:
-        with lock:
+        with lock, exclusive_backup_lock(lock):
+            if recovering:
+                info = inspect_backup_lock(lock_path, handle=lock)
+                if info.running is not False:
+                    raise backup_lock_error(destination, info)
+                owned = True
+                print(f'[UNLOCK] Reclaimed stale lock: "{lock_path}"; previous PID={info.pid}')
             # Another backup may have saved state between the preflight and lock acquisition.
             validate_backup_destination(destination, incremental=incremental, lock_owned=True)
-            lock.write(f"pid={os.getpid()}\n")
+            lock.seek(0)
+            lock.truncate()
+            lock.write(f"pid={os.getpid()}\nhost={socket.gethostname()}\n")
             lock.flush()
             yield
     finally:
-        lock_path.unlink(missing_ok=True)
+        if owned:
+            lock_path.unlink(missing_ok=True)
 
 
 def create_work_directory(parent: Path, *, prefix: str) -> Path:
@@ -2020,12 +2164,12 @@ def cleanup_quarantine_target(root: Path, destination: Path, path: Path, *, work
     return root / ("work" if work else "archives") / relative
 
 
-def run_archive_cleanup(destination: Path, *, dry_run: bool = False) -> int:
+def run_archive_cleanup(destination: Path, *, dry_run: bool = False, force: bool = False) -> int:
     """Quarantine uncertain files and clear unfinished records under the backup lock; never delete archives."""
     state_path = destination / STATE_FILENAME
     quarantine = destination / f"{QUARANTINE_PREFIX}{uuid.uuid4().hex}"
     try:
-        with backup_session(destination, incremental=True, dry_run=dry_run):
+        with backup_session(destination, incremental=True, dry_run=dry_run, force=force):
             snapshot = read_backup_state(state_path)
             state = snapshot.state
             actions, warnings = plan_archive_cleanup(destination, state)
@@ -2088,7 +2232,7 @@ def run_archive_cleanup(destination: Path, *, dry_run: bool = False) -> int:
                                                     if key not in {"pending", "work_directories"}}
                     save_backup_state(state_path, state)
             else:
-                validate_backup_destination(destination, incremental=True)
+                validate_backup_destination(destination, incremental=True, force=force)
             print(f'Cleanup {"planned" if dry_run else "finished"}: records={len(actions)}, left={len(warnings)}')
             return int(ExitCode.STATUS_PROBLEMS) if warnings else 0
     except (OSError, ValueError, TypeError, KeyError) as error:
@@ -2220,6 +2364,8 @@ def create_argument_parser() -> argparse.ArgumentParser:
                                 help="clean only unfinished state records and associated working directories")
     cleanup_parser.add_argument("--dry-run", action="store_true",
                                 help="show files and state changes without writes, moves, or a lock")
+    cleanup_parser.add_argument("--force", action="store_true",
+                                help="reclaim a stale lock only when its owner PID is no longer running; dry run leaves it unchanged")
     return root_parser
 
 
@@ -2230,7 +2376,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if arguments.command == "archive":
-            return run_archive_cleanup(existing_directory(arguments.destination_path), dry_run=arguments.dry_run)
+            return run_archive_cleanup(existing_directory(arguments.destination_path), dry_run=arguments.dry_run,
+                                       force=arguments.force)
         if arguments.command == "status":
             return run_status(
                 existing_directory(arguments.destination_path),
