@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ArcTree
+import RenameArchiveSlash
 
 
 def directory_snapshot(directory: Path) -> dict:
@@ -1200,6 +1201,115 @@ class GroupingTests(unittest.TestCase):
         launch.assert_not_called()
 
 
+class RenameArchiveSlashTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.destination = Path(temporary.name)
+        self.old_archive = "Source\N{DIVISION SLASH}Nested.rar"
+        self.volumes = [self.destination / f"Source\N{DIVISION SLASH}Nested.part{number}.rar"
+                        for number in (1, 2)]
+        for number, path in enumerate(self.volumes):
+            path.write_bytes(f"volume {number}".encode())
+        self.work = self.destination / ".arctree-work-conversion"
+        self.work.mkdir()
+        (self.work / self.old_archive).write_bytes(b"old working archive")
+        self.scope = json.dumps(["D:\\Source\N{DIVISION SLASH}Original", "rar", True])
+        self.relative = "Folder\N{DIVISION SLASH}original"
+        self.entry = {"archive": self.old_archive, "pending": True,
+                      "files": {"data\N{DIVISION SLASH}original.txt": {"size": 7, "mtime_ns": 10}},
+                      "artifacts": ArcTree.artifact_snapshot(self.destination / self.old_archive),
+                      "work_directories": {self.work.name: {"archive": self.old_archive}}}
+        self.state_path = self.destination / ArcTree.STATE_FILENAME
+        ArcTree.save_backup_state(self.state_path, {"version": 1, "sources": {self.scope: {self.relative: self.entry}}})
+
+    def convert(self, **options):
+        with redirect_stdout(StringIO()):
+            return RenameArchiveSlash.rename_archive_slash(self.destination, **options)
+
+    def test_conversion_preserves_volumes_metadata_source_names_and_recovery_files(self):
+        untracked = self.destination / "notes\N{DIVISION SLASH}old.txt"
+        untracked.write_text("untracked", encoding="utf-8")
+        self.assertEqual(0, self.convert())
+        snapshot = ArcTree.read_backup_state(self.state_path)
+        self.assertEqual((), snapshot.issues)
+        entry = snapshot.state["sources"][self.scope][self.relative]
+        self.assertEqual("Source\N{FULLWIDTH SOLIDUS}Nested.rar", entry["archive"])
+        self.assertEqual(self.entry["files"], entry["files"])
+        self.assertEqual(self.entry["work_directories"], entry["work_directories"])
+        self.assertTrue(entry["pending"])
+        for number, path in enumerate(self.volumes):
+            target = path.with_name(RenameArchiveSlash.converted_name(path.name))
+            self.assertFalse(path.exists())
+            self.assertEqual(f"volume {number}".encode(), target.read_bytes())
+            self.assertEqual(self.entry["artifacts"][path.name], entry["artifacts"][target.name])
+            self.assertEqual(entry["artifacts"][target.name]["mtime_ns"], target.stat().st_mtime_ns)
+        self.assertEqual(b"old working archive", (self.work / self.old_archive).read_bytes())
+        self.assertTrue((self.destination / "notes\N{FULLWIDTH SOLIDUS}old.txt").is_file())
+        self.assertEqual(self.state_path.read_bytes(), ArcTree.state_backup_path(self.state_path).read_bytes())
+
+    def test_conversion_preview_leaves_names_and_both_state_copies_unchanged(self):
+        before = directory_snapshot(self.destination)
+        with patch.object(Path, "rename", side_effect=AssertionError("rename during preview")), \
+                patch("ArcTree.save_backup_state", side_effect=AssertionError("state written during preview")):
+            self.assertEqual(0, self.convert(dry_run=True))
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_name_collision_prevents_all_renames_and_state_updates(self):
+        target = self.volumes[1].with_name(RenameArchiveSlash.converted_name(self.volumes[1].name))
+        target.write_bytes(b"already exists")
+        before = directory_snapshot(self.destination)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.convert()
+        after = directory_snapshot(self.destination)
+        before.pop(".")
+        after.pop(".")
+        self.assertEqual(before, after)
+
+    def test_rerunning_after_partial_rename_completes_conversion_and_repairs_state_names(self):
+        old_state = self.state_path.read_bytes()
+        real_rename = Path.rename
+
+        def fail_second(path, target):
+            if path == self.volumes[1]:
+                raise PermissionError("second volume is busy")
+            return real_rename(path, target)
+
+        with patch.object(Path, "rename", fail_second), self.assertRaises(PermissionError):
+            self.convert()
+        self.assertEqual(old_state, self.state_path.read_bytes())
+        self.assertFalse(self.volumes[0].exists())
+        self.assertTrue(self.volumes[1].exists())
+        self.assertEqual(0, self.convert())
+        self.assertEqual((), ArcTree.read_backup_state(self.state_path).issues)
+        for path in self.volumes:
+            self.assertFalse(path.exists())
+            self.assertTrue(path.with_name(RenameArchiveSlash.converted_name(path.name)).exists())
+
+    def test_conversion_cannot_claim_a_target_owned_by_another_working_operation(self):
+        state = ArcTree.load_backup_state(self.state_path)
+        state["sources"]["Other"] = {"other": {"archive": "other.rar", "files": {}, "artifacts": {},
+            "work_directories": {".arctree-work-other": {"archive": RenameArchiveSlash.converted_name(self.old_archive)}}}}
+        ArcTree.save_backup_state(self.state_path, state)
+        before = self.state_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "collide in state"):
+            self.convert()
+        self.assertEqual(before, self.state_path.read_bytes())
+        self.assertTrue(all(path.is_file() for path in self.volumes))
+
+    def test_active_lock_and_invalid_state_prevent_conversion_even_with_force(self):
+        lock = self.destination / ArcTree.LOCK_FILENAME
+        lock.write_text(f"pid={ArcTree.os.getpid()}\n", encoding="utf-8")
+        with self.assertRaises(ArcTree.ArcTreeError):
+            self.convert(force=True)
+        lock.unlink()
+        for path in (self.state_path, ArcTree.state_backup_path(self.state_path)):
+            path.write_text("{invalid", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "No valid backup state copy"):
+            self.convert(force=True)
+        self.assertTrue(all(path.is_file() for path in self.volumes))
+
+
 class PathAndNamingTests(unittest.TestCase):
     def test_archive_names_support_both_delimiters(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -1212,7 +1322,7 @@ class PathAndNamingTests(unittest.TestCase):
                 ArcTree.archive_name(source, nested, use_slash=False),
             )
             self.assertEqual(
-                f"Source{ArcTree.DIVISION_SLASH}One{ArcTree.DIVISION_SLASH}Two",
+                "Source\N{FULLWIDTH SOLIDUS}One\N{FULLWIDTH SOLIDUS}Two",
                 ArcTree.archive_name(source, nested, use_slash=True),
             )
 
@@ -1705,6 +1815,23 @@ class IncrementalTests(unittest.TestCase):
 
     def contents(self):
         return json.loads(self.archive.read_text())
+
+    def test_slash_conversion_keeps_unchanged_archives_skippable_without_rebuilding(self):
+        nested = self.source / "Nested"
+        nested.mkdir()
+        (nested / "data.txt").write_text("nested", encoding="utf-8")
+
+        def backup():
+            return ArcTree.run_incremental_backup(self.source, self.destination, self.archiver,
+                                                  Path(sys.executable), use_slash=True, invocation=["ArcTree.py"])
+
+        with redirect_stdout(StringIO()), patch("ArcTree.FULLWIDTH_SOLIDUS", "\N{DIVISION SLASH}"):
+            self.assertEqual(0, backup())
+        with redirect_stdout(StringIO()):
+            self.assertEqual(0, RenameArchiveSlash.rename_archive_slash(self.destination))
+        with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=AssertionError("unchanged archive rebuilt")):
+            self.assertEqual(0, backup())
+        self.assertTrue((self.destination / "Source\N{FULLWIDTH SOLIDUS}Nested.arc").exists())
 
     def test_legacy_state_is_upgraded_even_when_all_archives_are_skipped(self):
         self.assertEqual(0, self.run_backup())

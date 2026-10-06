@@ -30,7 +30,7 @@ from enum import IntEnum
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
-DIVISION_SLASH = "\N{DIVISION SLASH}"
+FULLWIDTH_SOLIDUS = "\N{FULLWIDTH SOLIDUS}"
 DEFAULT_ARCHIVER = "rar"
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("ArcTree.json")
 STATE_FILENAME = ".arctree-state.json"
@@ -717,8 +717,8 @@ def drive_sign(path: Path) -> str:
     if drive:
         safe_drive = (
             drive.strip("\\/")
-            .replace("\\", DIVISION_SLASH)
-            .replace("/", DIVISION_SLASH)
+            .replace("\\", FULLWIDTH_SOLIDUS)
+            .replace("/", FULLWIDTH_SOLIDUS)
         )
         return f"{safe_drive}$"
     return "ROOT$"
@@ -727,7 +727,7 @@ def drive_sign(path: Path) -> str:
 def delimit_parts(parts: Iterable[str], *, use_slash: bool) -> str:
     path_parts = tuple(parts)
     if use_slash:
-        return DIVISION_SLASH.join(path_parts)
+        return FULLWIDTH_SOLIDUS.join(path_parts)
     return "".join(f"[{part}]" for part in path_parts)
 
 
@@ -2294,7 +2294,7 @@ def create_argument_parser() -> argparse.ArgumentParser:
         "--slash",
         dest="use_slash",
         action="store_true",
-        help=f'use "{DIVISION_SLASH}" as the path delimiter (default)',
+        help=f'use "{FULLWIDTH_SOLIDUS}" as the path delimiter (default)',
     )
     name_style.add_argument(
         "-b",
