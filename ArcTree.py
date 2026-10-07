@@ -38,6 +38,8 @@ STATE_BACKUP_FILENAME = STATE_FILENAME + ".bak"
 LOCK_FILENAME = ".arctree-state.lock"
 WORK_PREFIX = ".arctree-work-"
 QUARANTINE_PREFIX = ".arctree-quarantine-"
+FILE_LIST_PREFIX = ".arctree-list-"
+WINDOWS_COMMAND_LINE_LIMIT = 32767
 # Built-in defaults; external JSON files replace this configuration in full.
 DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
  'archivers': {'zip': {'executable': 'PkZipC',
@@ -988,10 +990,12 @@ def command_for_job(
     *,
     file_list: Path | None = None,
 ) -> list[str]:
-    arguments = archiver.recursive_arguments if job.recursive else archiver.arguments
+    # These arguments accept exact UTF-8 paths and preserve their archive paths;
+    # ordinary wildcard arguments (notably 7z's) are not interchangeable with them.
+    arguments = archiver.recursive_arguments if job.recursive or file_list is not None else archiver.arguments
     if arguments is None:
         raise ArcTreeError(
-            f'Archiver "{archiver.name}" has no recursive_arguments',
+            f'Archiver "{archiver.name}" has no recursive_arguments for UTF-8 file lists',
             ExitCode.INVALID_ARGUMENTS,
         )
     return [
@@ -1212,24 +1216,76 @@ def create_work_directory(parent: Path, *, prefix: str) -> Path:
     raise FileExistsError(f'Cannot create a unique work directory in "{parent}"')
 
 
+def uses_file_list(archiver: ArchiverConfig, job: ArchiveJob) -> bool:
+    return job.recursive or bool(job.file_specs and archiver.recursive_arguments is not None)
+
+
+def windows_command_length(command: Sequence[str]) -> int:
+    """Count the serialized Windows command in UTF-16 units, including its final NUL."""
+    # Quoting adds characters; non-BMP characters occupy two Windows WCHARs.
+    return len(subprocess.list2cmdline(command).encode("utf-16-le", errors="surrogatepass")) // 2 + 1
+
+
+def validate_command_length(command: Sequence[str]) -> None:
+    length = windows_command_length(command)
+    if os.name == "nt" and length > WINDOWS_COMMAND_LINE_LIMIT:
+        raise ArcTreeError(
+            f"Windows command line is too long: {length} UTF-16 units including NUL; "
+            f"limit is {WINDOWS_COMMAND_LINE_LIMIT}. "
+            "Configure recursive_arguments for UTF-8 @file lists, or shorten paths and archiver arguments.",
+            ExitCode.ARCHIVER_LAUNCH_FAILED,
+        )
+
+
+def preview_command(
+    executable: Path, archiver: ArchiverConfig, job: ArchiveJob, *, staged: bool = False,
+) -> list[str]:
+    """Check the eventual command without creating staging directories or list files."""
+    # On Windows work-directory names contain 32 hex digits, so placeholders have
+    # the same command-line length as the paths used by the real operation.
+    if staged:
+        job = replace(job, archive_path=job.archive_path.parent / (WORK_PREFIX + "0" * 32) / job.archive_path.name)
+    file_list = (job.archive_path.parent / (FILE_LIST_PREFIX + "0" * 32) / "files.lst"
+                 if uses_file_list(archiver, job) else None)
+    command = command_for_job(executable, archiver, job, file_list=file_list)
+    validate_command_length(command)
+    return command
+
+
+def command_details(command: Sequence[str], job: ArchiveJob, *, file_count: int | None = None) -> str:
+    input_mode = "list-file" if command[-1].startswith("@") else "arguments" if job.file_specs else "mask"
+    if file_count is None and job.file_specs:
+        file_count = len(job.file_specs)
+    files = f", files={file_count}" if file_count is not None else ""
+    limit = f"/{WINDOWS_COMMAND_LINE_LIMIT}" if os.name == "nt" else ""
+    return f"input={input_mode}{files}, command_length={windows_command_length(command)}{limit} UTF-16 units including NUL"
+
+
 @contextmanager
 def prepared_command(executable: Path, archiver: ArchiverConfig, job: ArchiveJob):
-    """Keep an exact UTF-8 file list alive for grouped jobs, outside the source tree."""
-    if not job.recursive:
-        yield command_for_job(executable, archiver, job)
+    """Keep exact UTF-8 input alive outside the source tree; reject oversized Windows commands."""
+    if not uses_file_list(archiver, job):
+        # Legacy/custom configurations without list support keep their ordinary
+        # arguments, but must fail clearly rather than exceed the process limit.
+        command = command_for_job(executable, archiver, job)
+        validate_command_length(command)
+        yield command
         return
-    folder = create_work_directory(job.archive_path.parent, prefix=".arctree-list-")
+    folder = create_work_directory(job.archive_path.parent, prefix=FILE_LIST_PREFIX)
     try:
         file_list = folder / "files.lst"
         # PKZIP treats quotes and a BOM as filename characters, silently skipping files.
         file_list.write_text("\n".join(job.file_specs) + "\n", encoding="utf-8")
-        yield command_for_job(executable, archiver, job, file_list=file_list)
+        command = command_for_job(executable, archiver, job, file_list=file_list)
+        validate_command_length(command)
+        yield command
     finally:
         shutil.rmtree(folder)
 
 
 def run_archiver(command: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess:
     """Wait for the direct child to stop before unwinding the destination lock."""
+    validate_command_length(command)
     with subprocess.Popen(command, cwd=cwd) as process:
         try:
             while True:
@@ -1313,27 +1369,31 @@ def run_backup(
                 except OSError as error:
                     raise ArcTreeError(f'Cannot preview archive "{job.archive_path}": {error}',
                                        ExitCode.BACKUP_STATE_ERROR) from error
-                write_dry_run_action(log, counts, action, job.archive_path, source=job.directory)
+                command = preview_command(executable, archiver, job)
+                write_dry_run_action(log, counts, action, job.archive_path, source=job.directory,
+                                     detail=command_details(command, job))
                 continue
 
             log.write(f'[:->] {timestamp()} "{job.directory}"')
             archive_started_at = local_now()
             try:
                 with prepared_command(executable, archiver, job) as command:
+                    log.write(f"Command input: {command_details(command, job)}")
                     log.write(
                         f"[:=>] {timestamp()} {source_parent}>"
                         f"{subprocess.list2cmdline(command)}"
                     )
                     result = run_archiver(command, cwd=source_parent)
-            except OSError as error:
+            except (OSError, ArcTreeError) as error:
+                code = error.return_code if isinstance(error, ArcTreeError) else ExitCode.ARCHIVER_LAUNCH_FAILED
                 elapsed = duration_stamp(local_now() - archive_started_at)
                 log.write(
-                    f"[:!{ExitCode.ARCHIVER_LAUNCH_FAILED}] {timestamp()} <{elapsed}> "
+                    f"[:!{code}] {timestamp()} <{elapsed}> "
                     f'Failed to launch {archiver.executable}: "{error}"'
                 )
                 highest_return_code = max(
                     highest_return_code,
-                    int(ExitCode.ARCHIVER_LAUNCH_FAILED),
+                    int(code),
                 )
                 continue
 
@@ -1748,6 +1808,7 @@ def run_incremental_backup(
                     file_count = f"{len(before)} file" + ("" if len(before) == 1 else "s")
                     detail = f"whole subtree ({file_count})" if job.recursive else file_count
                     if dry_run:
+                        command = preview_command(executable, archiver, job, staged=True)
                         action = ("REBUILD" if must_rebuild else "UPDATE") if artifacts else "CREATE"
                         added = len(before.keys() - old_files.keys())
                         removed = len(old_files.keys() - before.keys())
@@ -1765,7 +1826,8 @@ def run_incremental_backup(
                             (previous.get("archive") != job.archive_path.name, "archive name changed"),
                         ) if condition), "source files changed")
                         write_dry_run_action(log, counts, action, job.archive_path, source=job.directory,
-                            detail=f"{detail}; {reason}; added={added}, changed={changed}, removed={removed}")
+                            detail=f"{detail}; {reason}; added={added}, changed={changed}, removed={removed}; "
+                                   f"{command_details(command, job, file_count=len(before))}")
                         if previous.get("archive") and previous["archive"] != job.archive_path.name:
                             old_path = destination / previous["archive"]
                             if find_archive_artifacts(old_path):
@@ -1793,6 +1855,7 @@ def run_incremental_backup(
                         staged_job = replace(job, archive_path=staged_path)
                         operation = "running the archiver"
                         with prepared_command(executable, archiver, staged_job) as command:
+                            log.write(f"Command input: {command_details(command, staged_job, file_count=len(before))}")
                             log.write(f"[:=>] {subprocess.list2cmdline(command)}")
                             result = run_archiver(command, cwd=source.parent)
                         if result.returncode != 0:
@@ -1829,9 +1892,10 @@ def run_incremental_backup(
                         # Missing associations can be pruned by cleanup without another checkpoint.
                         del work_directories[staging.name]
                         log.write(f'[:=0] {timestamp()} "{job.archive_path}"')
-                    except OSError as error:
-                        log.write(f'[:!108] Failed while {operation}: {error}; recovery files: "{staging}"')
-                        highest = max(highest, int(ExitCode.BACKUP_STATE_ERROR))
+                    except (OSError, ArcTreeError) as error:
+                        code = error.return_code if isinstance(error, ArcTreeError) else ExitCode.BACKUP_STATE_ERROR
+                        log.write(f'[:!{code}] Failed while {operation}: {error}; recovery files: "{staging}"')
+                        highest = max(highest, int(code))
                 # Only a successful source run can remove archives for vanished/empty/excluded folders.
                 if highest == 0:
                     # Recheck the entire tree before deleting: an empty folder may have

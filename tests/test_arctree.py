@@ -993,6 +993,36 @@ class StoreOnlyTests(unittest.TestCase):
         self.assertIn("Warning:", stderr)
 
 
+class CommandLineTests(unittest.TestCase):
+    def test_windows_length_counts_quoting_escapes_and_surrogate_pairs(self):
+        self.assertEqual(19, ArcTree.windows_command_length(["tool", "a b", 'a"b', "\U0001f600"]))
+
+    def test_windows_limit_includes_the_final_nul_and_prevents_process_creation(self):
+        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system, patch("ArcTree.subprocess.Popen") as launch:
+            operating_system.name = "nt"
+            ArcTree.validate_command_length(["x" * 32766])
+            for argument, length in (("x" * 32767, 32768), ("\U0001f600" * 16384, 32769)):
+                with self.subTest(length=length), self.assertRaises(ArcTree.ArcTreeError) as raised:
+                    ArcTree.run_archiver([argument], cwd=Path.cwd())
+                self.assertEqual(107, raised.exception.return_code)
+                self.assertIn(str(length), str(raised.exception))
+                self.assertIn("32767", str(raised.exception))
+            launch.assert_not_called()
+
+    def test_legacy_commands_keep_short_explicit_arguments_but_reject_oversized_input(self):
+        archiver = ArcTree.ArchiverConfig("custom", "tool", "arc", ("update",), "*", None, {})
+        job = ArcTree.ArchiveJob(Path.cwd(), Path("test.arc"), "*", (".\\one.txt",))
+        with patch("ArcTree.create_work_directory") as create, patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+            operating_system.name = "nt"
+            with ArcTree.prepared_command(Path("tool"), archiver, job) as command:
+                self.assertEqual(["tool", "update", "test.arc", ".\\one.txt"], command)
+            job = replace(job, file_specs=tuple(f".\\long file {index:05d}.txt" for index in range(2000)))
+            with self.assertRaisesRegex(ArcTree.ArcTreeError, "recursive_arguments"):
+                with ArcTree.prepared_command(Path("tool"), archiver, job):
+                    self.fail("Oversized command was accepted")
+            create.assert_not_called()
+
+
 class GroupingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -1083,16 +1113,84 @@ class GroupingTests(unittest.TestCase):
 
     def test_large_unicode_file_list_stays_out_of_command_line_and_is_cleaned_on_failure(self) -> None:
         specs = tuple(f".\\Source\\Group\\\u0442\u0435\u0441\u0442 space {index:05d}.txt" for index in range(2000))
-        job = ArcTree.ArchiveJob(self.source, self.destination / "test.arc", "*", specs, recursive=True)
-        with self.assertRaisesRegex(RuntimeError, "archiver failure"):
-            with ArcTree.prepared_command(Path(sys.executable), self.archiver, job) as command:
-                self.assertLess(len(subprocess.list2cmdline(command)), 1000)
-                file_list = Path(command[-1][1:])
-                self.assertTrue(file_list.read_bytes().startswith(specs[0].encode("utf-8")))
-                self.assertEqual(specs, tuple(file_list.read_text(encoding="utf-8-sig").splitlines()))
-                self.assertFalse(file_list.is_relative_to(self.source))
-                raise RuntimeError("archiver failure")
-        self.assertFalse(file_list.exists())
+        self.assertGreater(ArcTree.windows_command_length(specs), ArcTree.WINDOWS_COMMAND_LINE_LIMIT)
+        for archiver in ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH).values():
+            for recursive in (False, True):
+                with self.subTest(archiver=archiver.name, recursive=recursive):
+                    job = ArcTree.ArchiveJob(self.source, self.destination / "test.arc", "*", specs, recursive=recursive)
+                    with self.assertRaisesRegex(RuntimeError, "archiver failure"):
+                        with ArcTree.prepared_command(Path(sys.executable), archiver, job) as command:
+                            self.assertLess(ArcTree.windows_command_length(command), 1000)
+                            self.assertEqual(archiver.recursive_arguments, tuple(command[1:-2]))
+                            file_list = Path(command[-1][1:])
+                            self.assertTrue(file_list.read_bytes().startswith(specs[0].encode("utf-8")))
+                            self.assertEqual(specs, tuple(file_list.read_text(encoding="utf-8").splitlines()))
+                            self.assertFalse(file_list.is_relative_to(self.source))
+                            raise RuntimeError("archiver failure")
+                    self.assertFalse(file_list.parent.exists())
+
+    def test_ordinary_folder_with_many_filtered_files_uses_a_list_in_both_backup_modes(self):
+        names = [f"фото space {index:05d}_{'x' * 48}.jpg" for index in range(749)]
+        for name in names:
+            self.write("Photos/" + name)
+        self.write("Photos/ignored.tmp", "excluded")
+        ignore = self.root / "ignore"
+        ignore.write_text("*.tmp\n", encoding="utf-8")
+        rules = ArcTree.load_ignore_rules(ignore)
+        for incremental in (False, True):
+            with self.subTest(incremental=incremental):
+                destination = self.root / ("Incremental" if incremental else "Normal")
+                destination.mkdir()
+                runner = ArcTree.run_incremental_backup if incremental else ArcTree.run_backup
+                with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=self.fake_run) as launch:
+                    self.assertEqual(0, runner(self.source, destination, self.archiver, Path(sys.executable),
+                        use_slash=False, invocation=["ArcTree.py"], ignore_rules=rules))
+                self.assertEqual(1, launch.call_count)
+                self.assertTrue(launch.call_args.args[0][-1].startswith("@"))
+                archive = destination / "[Source][Photos].arc"
+                self.assertEqual({"Source/Photos/" + name for name in names}, json.loads(archive.read_text()).keys())
+                journal = next(destination.glob("*.Log")).read_text(encoding="utf-8")
+                self.assertIn("input=list-file, files=749, command_length=", journal)
+                self.assertNotIn(names[0], journal)
+                self.assertLess(max(map(len, journal.splitlines())), 2000)
+                self.assertFalse(list(destination.rglob(ArcTree.FILE_LIST_PREFIX + "*")))
+                before = directory_snapshot(destination)
+                with redirect_stdout(StringIO()) as output, patch("ArcTree.run_archiver") as launch, \
+                        patch("ArcTree.create_work_directory", side_effect=AssertionError("write during dry run")):
+                    self.assertEqual(0, runner(self.source, destination, self.archiver, Path(sys.executable),
+                        use_slash=False, invocation=["ArcTree.py"], ignore_rules=rules, dry_run=True,
+                        **({"rebuild": True} if incremental else {})))
+                launch.assert_not_called()
+                self.assertIn("input=list-file, files=749", output.getvalue())
+                self.assertEqual(before, directory_snapshot(destination))
+
+    def test_ordinary_file_list_transport_keeps_existing_checkpoints_skippable(self):
+        self.write("Small/keep.txt")
+        self.write("Small/ignored.tmp")
+        ignore = self.root / "ignore"
+        ignore.write_text("*.tmp\n", encoding="utf-8")
+        rules = ArcTree.load_ignore_rules(ignore)
+        with patch("ArcTree.uses_file_list", return_value=False):
+            self.assertEqual(0, self.backup(ignore_rules=rules))
+        with patch("ArcTree.run_archiver", side_effect=AssertionError("unchanged archive rebuilt")), redirect_stdout(StringIO()):
+            self.assertEqual(0, ArcTree.run_incremental_backup(self.source, self.destination,
+                self.archiver, Path(sys.executable), use_slash=False, invocation=["ArcTree.py"], ignore_rules=rules))
+
+    def test_oversized_remaining_arguments_remove_the_list_and_fail_in_read_only_preview(self):
+        archiver = replace(self.archiver, recursive_arguments=("tree", "x" * 32767))
+        job = ArcTree.ArchiveJob(self.source, self.destination / "test.arc", "*", (".\\Source\\keep.txt",))
+        before = directory_snapshot(self.destination)
+        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+            operating_system.name = "nt"
+            with self.assertRaises(ArcTree.ArcTreeError) as raised:
+                ArcTree.preview_command(Path(sys.executable), archiver, job, staged=True)
+            self.assertEqual(107, raised.exception.return_code)
+            self.assertEqual(before, directory_snapshot(self.destination))
+            with self.assertRaises(ArcTree.ArcTreeError) as raised:
+                with ArcTree.prepared_command(Path(sys.executable), archiver, job):
+                    self.fail("Oversized command was accepted after list conversion")
+            self.assertEqual(107, raised.exception.return_code)
+        self.assertFalse(list(self.destination.iterdir()))
 
     def test_merge_split_and_deletion_remove_only_obsolete_owned_archives(self) -> None:
         self.write("Small/a.txt")
@@ -1815,6 +1913,25 @@ class IncrementalTests(unittest.TestCase):
 
     def contents(self):
         return json.loads(self.archive.read_text())
+
+    def test_command_limit_failure_keeps_the_previous_archive_and_dry_run_changes_nothing(self):
+        self.assertEqual(0, self.run_backup())
+        old_archive = self.archive.read_bytes()
+        self.archiver = replace(self.archiver, arguments=(*self.archiver.arguments, "x" * 32767))
+        before = directory_snapshot(self.destination)
+        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system, patch("ArcTree.subprocess.Popen") as launch:
+            operating_system.name = "nt"
+            with self.assertRaises(ArcTree.ArcTreeError) as raised:
+                self.run_backup(dry_run=True)
+            self.assertEqual(107, raised.exception.return_code)
+            self.assertEqual(before, directory_snapshot(self.destination))
+            self.assertEqual(107, self.run_backup())
+            launch.assert_not_called()
+        self.assertEqual(old_archive, self.archive.read_bytes())
+        self.assertFalse((self.destination / ArcTree.LOCK_FILENAME).exists())
+        entry, = next(iter(ArcTree.load_backup_state(self.destination / ArcTree.STATE_FILENAME)["sources"].values())).values()
+        self.assertTrue(entry["pending"])
+        self.assertIn("Windows command line is too long", next(self.destination.glob("*.Log")).read_text(encoding="utf-8"))
 
     def test_slash_conversion_keeps_unchanged_archives_skippable_without_rebuilding(self):
         nested = self.source / "Nested"
