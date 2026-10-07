@@ -1129,6 +1129,32 @@ class GroupingTests(unittest.TestCase):
                             raise RuntimeError("archiver failure")
                     self.assertFalse(file_list.parent.exists())
 
+    def test_pkzip_exact_lists_include_nested_files_without_searching_excluded_descendants(self):
+        import shutil
+        import zipfile
+
+        executable = shutil.which("PkZipC")
+        if executable is None:
+            self.skipTest("PKZIP is not installed")
+        self.write("Small/keep.txt")
+        self.write("Small/Child/deep.txt")
+        self.write("Small/Child/keep.txt", "excluded file")
+        self.write("Small/Ignored/keep.txt", "excluded subtree")
+        archiver = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["zip"]
+        for recursive in (False, True):
+            with self.subTest(recursive=recursive):
+                selected = ["Source/Small/keep.txt"]
+                if recursive:
+                    selected.append("Source/Small/Child/deep.txt")
+                archive = self.destination / f"exact-{recursive}.zip"
+                job = ArcTree.ArchiveJob(self.source / "Small", archive, "*.*",
+                    tuple(".\\" + name.replace("/", "\\") for name in selected), recursive=recursive)
+                with ArcTree.prepared_command(Path(executable), archiver, job) as command:
+                    result = subprocess.run(command, cwd=self.source.parent, capture_output=True, timeout=30)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                with zipfile.ZipFile(archive) as zipped:
+                    self.assertEqual(set(selected), set(zipped.namelist()))
+
     def test_ordinary_folder_with_many_filtered_files_uses_a_list_in_both_backup_modes(self):
         names = [f"фото space {index:05d}_{'x' * 48}.jpg" for index in range(749)]
         for name in names:

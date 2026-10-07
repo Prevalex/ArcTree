@@ -54,6 +54,8 @@ DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
                        'file_mask': '*.*',
                        'nothing_to_do_code': 8,
                        'store_only': None,
+                       # Exact lists already include descendants; -recurse would
+                       # also pick matching names from excluded directories.
                        'recursive_arguments': ['-add=update',
                                                '-span={volume_size_bytes}',
                                                '-max', '-deflate64',
