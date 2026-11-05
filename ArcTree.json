@@ -7,9 +7,9 @@
       "arguments": [
         "-add=update",
         "-span={volume_size_bytes}",
-        "-max",
+        "-level=5",
         "-deflate64",
-        "-silent=progress,banner",
+        "-silent=normal",
         "-UTF8",
         "-path=current"
       ],
@@ -19,9 +19,9 @@
       "recursive_arguments": [
         "-add=update",
         "-span={volume_size_bytes}",
-        "-max",
+        "-level=5",
         "-deflate64",
-        "-silent=progress,banner",
+        "-silent=normal",
         "-UTF8",
         "-path=current"
       ],
@@ -109,7 +109,13 @@
       "extension": "rar",
       "arguments": [
         "u",
-        "-m5",
+        "-m3",
+        "-ma5",
+        "-md32m",
+        "-htc",
+        "-os",
+        "-ts",
+        "-idq",
         "-v{volume_size_bytes}b"
       ],
       "file_mask": "*.*",
@@ -117,7 +123,13 @@
       "store_only": "-ms",
       "recursive_arguments": [
         "u",
-        "-m5",
+        "-m3",
+        "-ma5",
+        "-md32m",
+        "-htc",
+        "-os",
+        "-ts",
+        "-idq",
         "-v{volume_size_bytes}b",
         "-r-",
         "-scfl"
@@ -146,7 +158,19 @@
         "-v{volume_size_bytes}b",
         "-t7z",
         "-r-",
-        "-mx9",
+        "-m0=LZMA2",
+        "-mmt=on",
+        "-mx5",
+        "-md=32m",
+        "-mfb=32",
+        "-ms=8g",
+        "-mqs=on",
+        "-snl",
+        "-mtc=on",
+        "-mta=on",
+        "-sccUTF-8",
+        "-bb0",
+        "-bsp2",
         "-x!*\\",
         "-scsUTF-8"
       ],
@@ -158,7 +182,19 @@
         "-v{volume_size_bytes}b",
         "-t7z",
         "-r-",
-        "-mx9",
+        "-m0=LZMA2",
+        "-mmt=on",
+        "-mx5",
+        "-md=32m",
+        "-mfb=32",
+        "-ms=8g",
+        "-mqs=on",
+        "-snl",
+        "-mtc=on",
+        "-mta=on",
+        "-sccUTF-8",
+        "-bb0",
+        "-bsp2",
         "-scsUTF-8",
         "-spf"
       ],
@@ -169,6 +205,13 @@
         "8": "Not enough memory for operation",
         "255": "User stopped the process"
       }
+    },
+    "tar.zst": {
+      "backend": "tar.zst",
+      "extension": "tar.zst",
+      "file_mask": "*",
+      "compression_level": 12,
+      "threads": -1
     }
   }
 }

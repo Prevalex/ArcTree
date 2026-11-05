@@ -26,14 +26,14 @@ def convert_state_names(state: dict) -> int:
             owner = (scope, relative)
             old_name = entry["archive"]
             new_name = converted_name(old_name)
-            owners.setdefault(new_name.casefold(), {}).setdefault(owner, set()).add(old_name.casefold())
+            owners.setdefault(ArcTree.file_name_key(new_name), {}).setdefault(owner, set()).add(ArcTree.file_name_key(old_name))
             for operation in entry.get("work_directories", {}).values():
-                name = operation["archive"].casefold()
+                name = ArcTree.file_name_key(operation["archive"])
                 owners.setdefault(name, {}).setdefault(owner, set()).add(name)
             artifacts = {}
             for name, metadata in entry.get("artifacts", {}).items():
                 target = converted_name(name)
-                if target.casefold() in {existing.casefold() for existing in artifacts}:
+                if ArcTree.file_name_key(target) in {ArcTree.file_name_key(existing) for existing in artifacts}:
                     raise ValueError(f'Archive volumes collide in state after conversion: "{target}"')
                 artifacts[target] = metadata
             if new_name != old_name or artifacts != entry.get("artifacts", {}):
@@ -54,16 +54,16 @@ def rename_archive_slash(destination: Path, *, dry_run: bool = False, force: boo
         snapshot = ArcTree.read_backup_state(state_path)
         plan = []
         targets = set()
-        for path in sorted(destination.iterdir(), key=lambda item: item.name.casefold()):
+        for path in sorted(destination.iterdir(), key=lambda item: ArcTree.file_name_key(item.name)):
             if OLD_SLASH not in path.name:
                 continue
             value = ArcTree.cleanup_path_stat(path)
             if not stat.S_ISREG(value.st_mode):
                 continue
             target = path.with_name(converted_name(path.name))
-            if target.name.casefold() in targets or ArcTree.backup_marker_exists(target):
+            if ArcTree.file_name_key(target.name) in targets or ArcTree.backup_marker_exists(target):
                 raise ValueError(f'Rename target already exists or is ambiguous: "{target}"')
-            targets.add(target.name.casefold())
+            targets.add(ArcTree.file_name_key(target.name))
             plan.append((path, target, value))
         changed = convert_state_names(snapshot.state)
         print(f'Rename archive slash{" dry run" if dry_run else ""}: "{destination}"')

@@ -21,6 +21,7 @@ import socket
 import stat as stat_module
 import subprocess
 import sys
+import tarfile
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -46,9 +47,9 @@ DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
                        'extension': 'zip',
                        'arguments': ['-add=update',
                                      '-span={volume_size_bytes}',
-                                     '-max',
+                                     '-level=5',
                                      '-deflate64',
-                                     '-silent=progress,banner',
+                                     '-silent=normal',
                                      '-UTF8',
                                      '-path=current'],
                        'file_mask': '*.*',
@@ -58,8 +59,8 @@ DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
                        # also pick matching names from excluded directories.
                        'recursive_arguments': ['-add=update',
                                                '-span={volume_size_bytes}',
-                                               '-max', '-deflate64',
-                                               '-silent=progress,banner', '-UTF8',
+                                               '-level=5', '-deflate64',
+                                               '-silent=normal', '-UTF8',
                                                '-path=current'],
                        'exit_codes': {'1': 'PkZipC finished with Warnings.',
                                       '2': 'Ambiguous option or command specified.',
@@ -167,11 +168,13 @@ DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
                                       '255': 'User pressed ctrl-c or control-break.'}},
                'rar': {'executable': 'Rar',
                        'extension': 'rar',
-                       'arguments': ['u', '-m5', '-v{volume_size_bytes}b'],
+                       'arguments': ['u', '-m3', '-ma5', '-md32m', '-htc',
+                                     '-os', '-ts', '-idq', '-v{volume_size_bytes}b'],
                        'file_mask': '*.*',
                        'nothing_to_do_code': 10,
                        'store_only': '-ms',
-                       'recursive_arguments': ['u', '-m5', '-v{volume_size_bytes}b',
+                       'recursive_arguments': ['u', '-m3', '-ma5', '-md32m', '-htc',
+                                               '-os', '-ts', '-idq', '-v{volume_size_bytes}b',
                                                '-r-', '-scfl'],
                        'exit_codes': {'1': 'Non fatal error(s) occurred.',
                                       '2': 'A fatal error occurred.',
@@ -194,21 +197,30 @@ DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
                                     '-v{volume_size_bytes}b',
                                     '-t7z',
                                     '-r-',
-                                    '-mx9',
+                                    '-m0=LZMA2', '-mmt=on', '-mx5', '-md=32m',
+                                    '-mfb=32', '-ms=8g', '-mqs=on',
+                                    '-snl', '-mtc=on', '-mta=on',
+                                    '-sccUTF-8', '-bb0', '-bsp2',
                                     '-x!*\\',
                                     '-scsUTF-8'],
                       'file_mask': '*',
                       'nothing_to_do_code': None,
                       'store_only': None,
                       'recursive_arguments': ['u', '-v{volume_size_bytes}b', '-t7z',
-                                              '-r-', '-mx9', '-scsUTF-8', '-spf'],
+                                              '-r-', '-m0=LZMA2', '-mmt=on', '-mx5',
+                                              '-md=32m', '-mfb=32', '-ms=8g', '-mqs=on',
+                                              '-snl', '-mtc=on', '-mta=on',
+                                              '-sccUTF-8', '-bb0', '-bsp2',
+                                              '-scsUTF-8', '-spf'],
                       'exit_codes': {'1': 'Warning (Non fatal error(s)). For example, '
                                           'one or more files were locked by some other '
                                           'application, so they were not compressed.',
                                      '2': 'Fatal error',
                                      '7': 'Command line error',
                                      '8': 'Not enough memory for operation',
-                                     '255': 'User stopped the process'}}}}
+                                     '255': 'User stopped the process'}},
+               'tar.zst': {'backend': 'tar.zst', 'extension': 'tar.zst',
+                           'file_mask': '*', 'compression_level': 12, 'threads': -1}}}
 
 IGNORED_FILE_NAMES = frozenset({"desktop.ini", "thumbs.db"})
 IGNORED_DIRECTORY_NAMES = frozenset({".tmp.drivedownload", ".tmp.driveupload"})
@@ -240,7 +252,7 @@ class ArcTreeError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ArchiverConfig:
-    """Validated configuration for one command-line archiver."""
+    """Validated configuration for an external command or the internal TAR+Zstandard writer."""
 
     name: str
     executable: str
@@ -251,6 +263,9 @@ class ArchiverConfig:
     exit_codes: Mapping[int, str]
     store_only: str | None = None
     recursive_arguments: tuple[str, ...] | None = None
+    backend: str = "command"
+    compression_level: int = 12
+    threads: int = -1
 
     @classmethod
     def from_mapping(
@@ -260,6 +275,19 @@ class ArchiverConfig:
         *,
         volume_size_bytes: int,
     ) -> ArchiverConfig:
+        backend = value.get("backend", "command")
+        if backend not in ("command", "tar.zst"):
+            raise ValueError(f'archiver "{name}": backend must be "command" or "tar.zst"')
+        if backend == "tar.zst":
+            value = {"executable": "TAR+Zstandard", "arguments": [], "recursive_arguments": [],
+                     "file_mask": "*", "exit_codes": {}, **value}
+            if value["arguments"] != [] or value["recursive_arguments"] != [] or value.get("store_only") is not None:
+                raise ValueError(f'archiver "{name}": tar.zst does not accept command arguments or store_only')
+        level, threads = value.get("compression_level", 12), value.get("threads", -1)
+        if type(level) is not int or not 1 <= level <= 22:
+            raise ValueError(f'archiver "{name}": compression_level must be an integer from 1 to 22')
+        if type(threads) is not int or threads < -1:
+            raise ValueError(f'archiver "{name}": threads must be an integer >= -1')
         required = {"executable", "extension", "arguments", "file_mask", "exit_codes"}
         missing = required.difference(value)
         if missing:
@@ -279,7 +307,7 @@ class ArchiverConfig:
 
         recursive_value = value.get("recursive_arguments")
         if recursive_value is not None and (
-            not isinstance(recursive_value, list) or not recursive_value
+            not isinstance(recursive_value, list) or (not recursive_value and backend == "command")
             or not all(isinstance(argument, str) for argument in recursive_value)
         ):
             raise ValueError(
@@ -337,6 +365,9 @@ class ArchiverConfig:
             exit_codes=exit_codes,
             store_only=store_only,
             recursive_arguments=recursive_arguments,
+            backend=backend,
+            compression_level=level,
+            threads=threads,
         )
 
     def error_message(self, return_code: int) -> str:
@@ -482,6 +513,11 @@ class IgnoreRule:
         )
 
 
+def file_name_key(name: str) -> str:
+    """Keep POSIX names distinct; preserve the existing case-insensitive Windows comparison."""
+    return name.casefold() if os.name == "nt" else name
+
+
 def load_ignore_rules(path: Path, *, optional: bool = False) -> tuple[IgnoreRule, ...]:
     """Read a root-relative subset of gitignore syntax from a UTF-8 file."""
     try:
@@ -527,7 +563,8 @@ def load_ignore_rules(path: Path, *, optional: bool = False) -> tuple[IgnoreRule
             else:
                 expression.append(re.escape(text[index]))
                 index += 1
-        rules.append(IgnoreRule(re.compile(prefix + "".join(expression), re.IGNORECASE), directories_only))
+        flags = re.IGNORECASE if os.name == "nt" else 0
+        rules.append(IgnoreRule(re.compile(prefix + "".join(expression), flags), directories_only))
     return tuple(rules)
 
 
@@ -650,7 +687,7 @@ def validate_unique_source_namespaces(sources: Sequence[Path]) -> None:
     namespaces: dict[str, Path] = {}
     conflicts: list[str] = []
     for source in sources:
-        namespace = archive_name(source, source, use_slash=False).casefold()
+        namespace = file_name_key(archive_name(source, source, use_slash=False))
         previous_source = namespaces.get(namespace)
         if previous_source is None:
             namespaces[namespace] = source
@@ -671,20 +708,23 @@ def resolve_executable(executable: str) -> Path:
     configured_path = Path(executable).expanduser()
     explicit_path = configured_path.is_absolute() or configured_path.parent != Path(".")
 
+    names = [executable]
+    if os.name != "nt" and not explicit_path:
+        names.extend({"Rar": ("rar",), "PkZipC": ("pkzipc",), "7z": ("7zz",)}.get(executable, ()))
     candidates: list[Path] = []
     if explicit_path:
         candidates.append(configured_path)
     else:
-        candidates.append(Path.cwd() / configured_path)
-        if configured_path.suffix.lower() != ".exe":
+        candidates.extend(Path.cwd() / name for name in names)
+        if os.name == "nt" and configured_path.suffix.lower() != ".exe":
             candidates.append(Path.cwd() / f"{configured_path}.exe")
 
     for candidate in candidates:
-        if candidate.is_file():
+        if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
             return candidate.resolve()
 
-    located = shutil.which(executable)
-    if located is None and not configured_path.suffix:
+    located = next((path for name in names if (path := shutil.which(name)) is not None), None)
+    if located is None and os.name == "nt" and not configured_path.suffix:
         located = shutil.which(f"{executable}.exe")
     if located is None:
         raise ArcTreeError(
@@ -750,19 +790,21 @@ def directory_skip_marker(directory: Path, file_names: Sequence[str]) -> str:
 
     if not file_names:
         return "[:._]"
-    if all(file_name.casefold() in IGNORED_FILE_NAMES for file_name in file_names):
+    if all(file_name_key(file_name) in IGNORED_FILE_NAMES for file_name in file_names):
         return "[:..]"
-    if directory.name.casefold() in IGNORED_DIRECTORY_NAMES:
+    if file_name_key(directory.name) in IGNORED_DIRECTORY_NAMES:
         return "[:..]"
     return ""
 
 
-def windows_file_spec(source_parent: Path, directory: Path, file_mask: str) -> str:
-    """Build the relative Windows wildcard expected by the archiver CLIs."""
+def relative_file_spec(source_parent: Path, directory: Path, file_mask: str) -> str:
+    """Build a host-relative path without interpreting characters inside a filename."""
 
     relative_parts = directory.relative_to(source_parent).parts
-    relative_spec = PureWindowsPath(*relative_parts, file_mask)
-    return f".\\{relative_spec}"
+    separator = "\\" if os.name == "nt" else "/"
+    if os.name == "nt":
+        file_mask = file_mask.replace("/", separator)
+    return "." + separator + separator.join((*relative_parts, file_mask))
 
 
 def raise_walk_error(error: OSError) -> None:
@@ -786,19 +828,19 @@ def iter_directory_jobs(
     for directory, directory_names, file_names in (walk_root or source).walk(on_error=raise_walk_error):
         for child in list(directory_names):
             relative = (directory / child).relative_to(source)
-            if child.casefold() in IGNORED_DIRECTORY_NAMES or any(
+            if file_name_key(child) in IGNORED_DIRECTORY_NAMES or any(
                 rule.matches(relative, is_directory=True) for rule in ignore_rules
             ):
                 directory_names.remove(child)
                 yield directory / child, None, f'[:..] {timestamp()} "{directory / child}" (excluded directory)'
-        directory_names.sort(key=str.casefold)
+        directory_names.sort(key=file_name_key)
         original_files = file_names
         file_names = [
             name for name in file_names
             if not any(rule.matches((directory / name).relative_to(source), is_directory=False)
                        for rule in ignore_rules)
         ]
-        file_names.sort(key=str.casefold)
+        file_names.sort(key=file_name_key)
         if original_files and not file_names:
             yield directory, None, f'[:..] {timestamp()} "{directory}" (all files excluded)'
             continue
@@ -808,14 +850,17 @@ def iter_directory_jobs(
             yield directory, None, f'{skip_marker} {timestamp()} "{directory}"'
             continue
 
+        # Exact lists keep 7z's source prefix and the selected files identical
+        # across ordinary folders, filtered folders and grouped subtrees.
+        explicit_files = archiver.recursive_arguments is not None or len(file_names) != len(original_files)
         selected_specs = tuple(
-            windows_file_spec(source_parent, directory, file_name)
+            relative_file_spec(source_parent, directory, file_name)
             for file_name in file_names
             if archiver.file_mask in ("*", "*.*") or fnmatch.fnmatchcase(
-                file_name.casefold(), archiver.file_mask.casefold()
+                file_name_key(file_name), file_name_key(archiver.file_mask)
             )
-        ) if len(file_names) != len(original_files) else ()
-        if len(file_names) != len(original_files) and not selected_specs:
+        ) if explicit_files else ()
+        if explicit_files and not selected_specs:
             yield directory, None, f'[:..] {timestamp()} "{directory}" (no files matching mask)'
             continue
         name = archive_name(source, directory, use_slash=use_slash)
@@ -824,7 +869,7 @@ def iter_directory_jobs(
             ArchiveJob(
                 directory=directory,
                 archive_path=destination / f"{name}.{archiver.extension}",
-                file_spec=windows_file_spec(
+                file_spec=relative_file_spec(
                     source_parent, directory, archiver.file_mask
                 ),
                 file_specs=selected_specs,
@@ -868,7 +913,7 @@ def iter_archive_jobs(
             if files:
                 sizes[directory] = sum(value["size"] for value in files.values())
                 local_specs[directory] = tuple(
-                    windows_file_spec(source.parent, directory, name) for name in files
+                    relative_file_spec(source.parent, directory, name) for name in files
                 )
     # Each selected file is stat-ed once; totals then flow from children to parents.
     for directory in sorted(entries, key=lambda path: len(path.parts), reverse=True):
@@ -885,41 +930,53 @@ def iter_archive_jobs(
             while subtree:
                 child = subtree.pop()
                 specs.extend(local_specs.get(child, ()))
-                subtree.extend(reversed(sorted(children[child], key=lambda path: path.name.casefold())))
+                subtree.extend(reversed(sorted(children[child], key=lambda path: file_name_key(path.name))))
             name = archive_name(source, directory, use_slash=use_slash)
             yield ArchiveJob(
                 directory, destination / f"{name}.{archiver.extension}",
-                windows_file_spec(source.parent, directory, archiver.file_mask),
+                relative_file_spec(source.parent, directory, archiver.file_mask),
                 tuple(specs), recursive=True,
             ), ""
             continue
         yield entries[directory]
-        pending.extend(reversed(sorted(children[directory], key=lambda path: path.name.casefold())))
+        pending.extend(reversed(sorted(children[directory], key=lambda path: file_name_key(path.name))))
 
 
 def is_archive_artifact(archive_name: str, file_name: str) -> bool:
     """Match a nominal archive filename to a regular result or one of its volumes."""
-    expected_name = archive_name.casefold()
-    candidate_name = file_name.casefold()
+    expected_name = file_name_key(archive_name)
+    candidate_name = file_name_key(file_name)
     archive_path = Path(expected_name)
     if candidate_name == expected_name:
         return True
     if candidate_name.startswith(f"{expected_name}."):
         if candidate_name.removeprefix(f"{expected_name}.").isdigit():
             return True
-    if archive_path.suffix == ".rar":
-        return bool(re.fullmatch(re.escape(archive_path.stem) + r"\.part\d+\.rar", candidate_name))
-    if archive_path.suffix == ".zip":
+    if archive_path.suffix.lower() == ".rar":
+        return bool(re.fullmatch(re.escape(archive_path.stem) + r"\.part\d+" + re.escape(archive_path.suffix), candidate_name))
+    if archive_path.suffix.lower() == ".zip":
         return bool(re.fullmatch(re.escape(archive_path.stem) + r"\.z\d+", candidate_name))
     return False
 
 
+def reject_name_alias(directory: Path, name: str, existing_names: set[str]) -> None:
+    """Refuse a POSIX lookup that aliases a differently spelled existing name on this filesystem."""
+    if os.name != "nt" and name not in existing_names and backup_marker_exists(directory / name):
+        raise ArcTreeError(f'Filename conflict: "{directory / name}" aliases a differently spelled existing name; '
+                           "use distinct archive names or a case-sensitive destination",
+                           ExitCode.INVALID_ARGUMENTS)
+
+
 def find_archive_artifacts(archive_path: Path) -> list[Path]:
     """Find a regular archive or its RAR/7z split-volume files."""
-    artifacts = [candidate for candidate in archive_path.parent.iterdir()
+    candidates = archive_path.parent.iterdir()
+    if os.name != "nt":
+        candidates = list(candidates)
+        reject_name_alias(archive_path.parent, archive_path.name, {path.name for path in candidates})
+    artifacts = [candidate for candidate in candidates
                  if candidate.is_file() and is_archive_artifact(archive_path.name, candidate.name)]
 
-    return sorted(artifacts, key=lambda item: item.name.casefold())
+    return sorted(artifacts, key=lambda item: file_name_key(item.name))
 
 
 def archive_status(archive_path: Path) -> tuple[str, bool]:
@@ -1219,7 +1276,68 @@ def create_work_directory(parent: Path, *, prefix: str) -> Path:
 
 
 def uses_file_list(archiver: ArchiverConfig, job: ArchiveJob) -> bool:
-    return job.recursive or bool(job.file_specs and archiver.recursive_arguments is not None)
+    return archiver.backend == "command" and (
+        job.recursive or bool(job.file_specs and archiver.recursive_arguments is not None))
+
+
+def load_zstandard():
+    """Load the optional writer only when TAR+Zstandard is selected."""
+    try:
+        import zstandard
+    except ImportError as error:
+        raise ArcTreeError(
+            'TAR+Zstandard requires the zstandard package. Install it with: '
+            f'"{sys.executable}" -m pip install -r "{Path(__file__).with_name("requirements-tar-zst.txt")}"',
+            ExitCode.ARCHIVER_NOT_FOUND,
+        ) from error
+    return zstandard
+
+
+def resolve_archiver(archiver: ArchiverConfig) -> Path:
+    if archiver.backend == "tar.zst":
+        return Path(load_zstandard().__file__).resolve()
+    return resolve_executable(archiver.executable)
+
+
+def write_tar_zst(archiver: ArchiverConfig, job: ArchiveJob, *, source_parent: Path) -> None:
+    """Stream exactly the selected files as PAX TAR; callers publish the staged result after verification."""
+    if not job.file_specs:
+        raise ArcTreeError("TAR+Zstandard requires an exact, non-empty file selection", ExitCode.INVALID_ARGUMENTS)
+    zstandard = load_zstandard()
+    try:
+        compressor = zstandard.ZstdCompressor(
+            level=archiver.compression_level, threads=archiver.threads, write_checksum=True)
+        with job.archive_path.open("xb") as output, compressor.stream_writer(output) as stream:
+            with tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT, dereference=True) as archive:
+                for spec in job.file_specs:
+                    relative = Path(spec)
+                    if relative.drive or relative.root or ".." in relative.parts:
+                        raise ValueError(f"Expected a source-relative file: {spec}")
+                    path = source_parent.joinpath(*relative.parts)
+                    archive.add(path, arcname=relative.as_posix(), recursive=False)
+    except (tarfile.TarError, zstandard.ZstdError, ValueError) as error:
+        raise ArcTreeError(f'TAR+Zstandard failed: {error}', ExitCode.ARCHIVER_LAUNCH_FAILED) from error
+
+
+def preview_job_details(executable: Path, archiver: ArchiverConfig, job: ArchiveJob, *,
+                        staged: bool = False, file_count: int | None = None) -> str:
+    if archiver.backend == "tar.zst":
+        count = len(job.file_specs) if file_count is None else file_count
+        return f"input=files, files={count}, level={archiver.compression_level}, threads={archiver.threads}"
+    return command_details(preview_command(executable, archiver, job, staged=staged), job, file_count=file_count)
+
+
+def execute_archive_job(executable: Path, archiver: ArchiverConfig, job: ArchiveJob, *,
+                        source_parent: Path, log: BackupLog, file_count: int | None = None) -> subprocess.CompletedProcess:
+    """Write one staged internal archive or execute the configured external command."""
+    if archiver.backend == "tar.zst":
+        log.write(f"[:=>] TAR+Zstandard: {preview_job_details(executable, archiver, job, file_count=file_count)}")
+        write_tar_zst(archiver, job, source_parent=source_parent)
+        return subprocess.CompletedProcess([], 0)
+    with prepared_command(executable, archiver, job) as command:
+        log.write(f"Command input: {command_details(command, job, file_count=file_count)}")
+        log.write(f"[:=>] {subprocess.list2cmdline(command)}")
+        return run_archiver(command, cwd=source_parent)
 
 
 def windows_command_length(command: Sequence[str]) -> int:
@@ -1239,6 +1357,12 @@ def validate_command_length(command: Sequence[str]) -> None:
         )
 
 
+def validate_file_list_names(job: ArchiveJob) -> None:
+    if any("\n" in spec or "\r" in spec for spec in job.file_specs):
+        raise ArcTreeError("An external @file list cannot represent filenames containing line breaks; "
+                           "use tar.zst for these files", ExitCode.INVALID_ARGUMENTS)
+
+
 def preview_command(
     executable: Path, archiver: ArchiverConfig, job: ArchiveJob, *, staged: bool = False,
 ) -> list[str]:
@@ -1249,6 +1373,8 @@ def preview_command(
         job = replace(job, archive_path=job.archive_path.parent / (WORK_PREFIX + "0" * 32) / job.archive_path.name)
     file_list = (job.archive_path.parent / (FILE_LIST_PREFIX + "0" * 32) / "files.lst"
                  if uses_file_list(archiver, job) else None)
+    if file_list is not None:
+        validate_file_list_names(job)
     command = command_for_job(executable, archiver, job, file_list=file_list)
     validate_command_length(command)
     return command
@@ -1273,6 +1399,7 @@ def prepared_command(executable: Path, archiver: ArchiverConfig, job: ArchiveJob
         validate_command_length(command)
         yield command
         return
+    validate_file_list_names(job)
     folder = create_work_directory(job.archive_path.parent, prefix=FILE_LIST_PREFIX)
     try:
         file_list = folder / "files.lst"
@@ -1317,6 +1444,11 @@ def run_backup(
     dry_run: bool = False,
 ) -> int:
     """Run archive jobs and journal them, or preview them without creating any files."""
+
+    if archiver.backend == "tar.zst":
+        return run_incremental_backup(source, destination, archiver, executable, use_slash=use_slash,
+            invocation=invocation, ignore_rules=ignore_rules, group_size=group_size,
+            group_depth=group_depth, dry_run=dry_run)
 
     source_name = drive_sign(source) if source.parent == source else source.name
     log_name = (
@@ -1371,21 +1503,14 @@ def run_backup(
                 except OSError as error:
                     raise ArcTreeError(f'Cannot preview archive "{job.archive_path}": {error}',
                                        ExitCode.BACKUP_STATE_ERROR) from error
-                command = preview_command(executable, archiver, job)
                 write_dry_run_action(log, counts, action, job.archive_path, source=job.directory,
-                                     detail=command_details(command, job))
+                                     detail=preview_job_details(executable, archiver, job))
                 continue
 
             log.write(f'[:->] {timestamp()} "{job.directory}"')
             archive_started_at = local_now()
             try:
-                with prepared_command(executable, archiver, job) as command:
-                    log.write(f"Command input: {command_details(command, job)}")
-                    log.write(
-                        f"[:=>] {timestamp()} {source_parent}>"
-                        f"{subprocess.list2cmdline(command)}"
-                    )
-                    result = run_archiver(command, cwd=source_parent)
+                result = execute_archive_job(executable, archiver, job, source_parent=source_parent, log=log)
             except (OSError, ArcTreeError) as error:
                 code = error.return_code if isinstance(error, ArcTreeError) else ExitCode.ARCHIVER_LAUNCH_FAILED
                 elapsed = duration_stamp(local_now() - archive_started_at)
@@ -1476,14 +1601,14 @@ def file_snapshot(job: ArchiveJob, archiver: ArchiverConfig,
                     files[relative] = value
         return files
     files = {}
-    for path in sorted(job.directory.iterdir(), key=lambda item: item.name.casefold()):
+    for path in sorted(job.directory.iterdir(), key=lambda item: file_name_key(item.name)):
         stat = path.stat()
         if not stat_module.S_ISREG(stat.st_mode):
             continue
         if any(rule.matches(path.relative_to(source), is_directory=False) for rule in rules):
             continue
         if archiver.file_mask not in ("*", "*.*") and not fnmatch.fnmatchcase(
-            path.name.casefold(), archiver.file_mask.casefold()
+            file_name_key(path.name), file_name_key(archiver.file_mask)
         ):
             continue
         value = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
@@ -1691,6 +1816,10 @@ def save_backup_state(path: Path, state: dict) -> None:
 
 def promote_archive(staged: Path, target: Path, rollback: Path) -> None:
     """Replace all volumes, rolling back on an ordinary filesystem failure."""
+    if os.name != "nt":
+        existing_names = {path.name for path in target.parent.iterdir()}
+        for artifact in find_archive_artifacts(staged):
+            reject_name_alias(target.parent, artifact.name, existing_names)
     moved_old = []
     moved_new = []
     try:
@@ -1708,6 +1837,67 @@ def promote_archive(staged: Path, target: Path, rollback: Path) -> None:
         for saved, old in moved_old:
             replace_with_retry(saved, old)
         raise
+
+
+def compatible_archive_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Ignore known per-entry compression policies; retain paths, selection and unknown options."""
+    if settings.get("backend") == "tar.zst":
+        settings = {key: value for key, value in settings.items() if key not in ("compression_level", "threads")}
+    family = PureWindowsPath(settings["executable"]).stem.casefold()
+    patterns = {
+        "pkzipc": r"-(?:level=[0-9]|max|deflate(?:64)?|silent=.+)",
+        "rar": (r"-(?:m[0-5]|md\d+[kmg]?|mt\d+|ma5|ht[bc]|os|ts[mcap]?[+\-1]?"
+                r"|id[cdnpq]+|r-|scfl)"),
+        "7z": (r"-(?:mx=?[0-9]|m0=(?:lzma2?|copy|ppmd|bzip2)|md=?\d+[bkmg]?"
+               r"|mfb=?\d+|ms=(?:on|off|\d+[bkmg]?)|mqs=(?:on|off)|mmt=(?:on|off|\d+)"
+               r"|mt[ca]=(?:on|off)|snl|sccutf-8|bb[0-3]|bs[oep][0-2]|r-|scsutf-8)"),
+    }
+    pattern = patterns.get(family)
+    return {**settings, "settings_policy": "compression-independent-v1",
+            "recursive": settings.get("recursive", False),
+            "arguments": [argument for argument in settings["arguments"]
+                          if pattern is None or re.fullmatch(pattern, argument, re.IGNORECASE) is None]}
+
+
+def archive_settings_fingerprints(
+    settings: Mapping[str, Any], archiver: ArchiverConfig, job: ArchiveJob,
+) -> tuple[str, set[str]]:
+    """Match old full-command hashes only when their known layout agrees with the current job."""
+    effective = dict(settings)
+    if uses_file_list(archiver, job):
+        effective.update(arguments=archiver.recursive_arguments, recursive=job.recursive)
+    elif archiver.backend == "tar.zst":
+        effective["recursive"] = job.recursive
+    compatible = compatible_archive_settings(effective)
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    fingerprint = digest(compatible)
+    accepted = {fingerprint, digest(effective)}
+    candidates = [dict(settings)]
+    # Older states contain only a hash, so arbitrary previous commands cannot
+    # be recovered. Recognize the shipped defaults without guessing user options.
+    legacy_arguments = {
+        "pkzipc": (["-add=update", "-span=4294963200", "-max", "-deflate64",
+                    "-silent=progress,banner", "-UTF8", "-path=current"], []),
+        "rar": (["u", "-m5", "-v4294963200b"], ["-r-", "-scfl"]),
+        "7z": (["u", "-v4294963200b", "-t7z", "-r-", "-mx9", "-x!*\\", "-scsUTF-8"],
+               ["u", "-v4294963200b", "-t7z", "-r-", "-mx9", "-scsUTF-8", "-spf"]),
+    }
+    family = PureWindowsPath(archiver.executable).stem.casefold()
+    if family in legacy_arguments:
+        ordinary, extra = legacy_arguments[family]
+        listed = extra if family == "7z" else ordinary + extra
+        if family == "rar" and archiver.store_only == "-ms":
+            suffix = [argument for argument in effective["arguments"] if argument.startswith("-ms")]
+            ordinary, listed = ordinary + suffix, listed + suffix
+        candidates.extend(({**settings, "arguments": ordinary},
+                           {**settings, "arguments": listed, "recursive": job.recursive}))
+    for candidate in candidates:
+        if compatible_archive_settings(candidate) == compatible:
+            accepted.add(digest(candidate))
+    return fingerprint, accepted
 
 
 def run_incremental_backup(
@@ -1731,14 +1921,17 @@ def run_incremental_backup(
             key = json.dumps([os.path.normcase(str(source)), archiver.name, use_slash], ensure_ascii=False)
             entries = state["sources"].setdefault(key, {})
             settings = asdict(archiver)
+            if archiver.backend == "command":
+                # Preserve existing command fingerprints when adding internal-backend fields.
+                for field in ("backend", "compression_level", "threads"):
+                    settings.pop(field)
             # The capability itself does not affect archives; its use changes arguments.
             # Keep fingerprints compatible with states created before this field existed.
             settings.pop("store_only")
-            recursive_arguments = settings.pop("recursive_arguments")
+            settings.pop("recursive_arguments")
             settings["executable_path"] = str(executable)
             settings["executable_mtime_ns"] = executable.stat().st_mtime_ns
             settings["hashes"] = verify_content
-            fingerprint = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
             log_path = destination / f"{source.name or drive_sign(source)}_{timestamp(for_filename=True)}_IncrementalTree.Log"
             highest = 0
             counts = dict.fromkeys(("CREATE", "UPDATE", "REBUILD", "SKIP", "REMOVE"), 0)
@@ -1763,17 +1956,17 @@ def run_incremental_backup(
                         if files:
                             if job.recursive:
                                 job = replace(job, file_specs=tuple(
-                                    windows_file_spec(source.parent, job.directory, name)
+                                    relative_file_spec(source.parent, job.directory, name)
                                     for name in files
                                 ))
                             jobs.append((job, files))
-                owned_names = {name.casefold() for entry in entries.values()
+                owned_names = {file_name_key(name) for entry in entries.values()
                                for name in (entry["archive"], *(operation["archive"]
                                             for operation in entry.get("work_directories", {}).values()))}
-                requested_names = owned_names | {job.archive_path.name.casefold() for job, _ in jobs}
+                requested_names = owned_names | {file_name_key(job.archive_path.name) for job, _ in jobs}
                 for other_key, other_entries in state["sources"].items():
                     if other_key != key and requested_names.intersection(
-                        name.casefold() for entry in other_entries.values()
+                        file_name_key(name) for entry in other_entries.values()
                         for name in (entry["archive"], *(operation["archive"]
                                      for operation in entry.get("work_directories", {}).values()))
                     ):
@@ -1783,11 +1976,8 @@ def run_incremental_backup(
                     relative = job.directory.relative_to(source).as_posix()
                     previous = entries.get(relative, {})
                     artifacts = artifact_snapshot(job.archive_path)
-                    job_fingerprint = fingerprint
-                    if job.recursive:
-                        recursive_settings = {**settings, "arguments": recursive_arguments, "recursive": True}
-                        job_fingerprint = hashlib.sha256(json.dumps(recursive_settings, sort_keys=True).encode()).hexdigest()
-                    same_settings = previous.get("settings") == job_fingerprint
+                    job_fingerprint, compatible_fingerprints = archive_settings_fingerprints(settings, archiver, job)
+                    same_settings = previous.get("settings") in compatible_fingerprints
                     if (not rebuild and not previous.get("pending") and same_settings
                         and snapshots_match(previous.get("files"), before, fft=fft) and artifacts
                         and snapshots_match(previous.get("artifacts"), artifacts, fft=fft)):
@@ -1795,10 +1985,13 @@ def run_incremental_backup(
                             write_dry_run_action(log, counts, "SKIP", job.archive_path,
                                                  source=job.directory, detail="unchanged")
                         else:
+                            if previous.get("settings") != job_fingerprint:
+                                previous["settings"] = job_fingerprint
+                                save_backup_state(state_path, state)
                             log.write(f'[:==] {timestamp()} Unchanged: "{job.directory}"')
                         continue
                     old_files = previous.get("files", {})
-                    must_rebuild = (rebuild or previous.get("pending") or not same_settings
+                    must_rebuild = (rebuild or archiver.backend == "tar.zst" or previous.get("pending") or not same_settings
                         or not artifacts or set(artifacts) != {job.archive_path.name}
                         or not snapshots_match(previous.get("artifacts"), artifacts, fft=fft)
                         or bool(set(old_files) - set(before))
@@ -1810,7 +2003,7 @@ def run_incremental_backup(
                     file_count = f"{len(before)} file" + ("" if len(before) == 1 else "s")
                     detail = f"whole subtree ({file_count})" if job.recursive else file_count
                     if dry_run:
-                        command = preview_command(executable, archiver, job, staged=True)
+                        command_info = preview_job_details(executable, archiver, job, staged=True, file_count=len(before))
                         action = ("REBUILD" if must_rebuild else "UPDATE") if artifacts else "CREATE"
                         added = len(before.keys() - old_files.keys())
                         removed = len(old_files.keys() - before.keys())
@@ -1826,10 +2019,11 @@ def run_incremental_backup(
                             (removed, "source files removed"),
                             (set(artifacts) != {job.archive_path.name}, "split archive must be rebuilt"),
                             (previous.get("archive") != job.archive_path.name, "archive name changed"),
+                            (archiver.backend == "tar.zst", "tar.zst archives cannot be updated"),
                         ) if condition), "source files changed")
                         write_dry_run_action(log, counts, action, job.archive_path, source=job.directory,
                             detail=f"{detail}; {reason}; added={added}, changed={changed}, removed={removed}; "
-                                   f"{command_details(command, job, file_count=len(before))}")
+                                   f"{command_info}")
                         if previous.get("archive") and previous["archive"] != job.archive_path.name:
                             old_path = destination / previous["archive"]
                             if find_archive_artifacts(old_path):
@@ -1856,10 +2050,8 @@ def run_incremental_backup(
                                 shutil.copy2(artifact, staging / artifact.name)
                         staged_job = replace(job, archive_path=staged_path)
                         operation = "running the archiver"
-                        with prepared_command(executable, archiver, staged_job) as command:
-                            log.write(f"Command input: {command_details(command, staged_job, file_count=len(before))}")
-                            log.write(f"[:=>] {subprocess.list2cmdline(command)}")
-                            result = run_archiver(command, cwd=source.parent)
+                        result = execute_archive_job(executable, archiver, staged_job,
+                            source_parent=source.parent, log=log, file_count=len(before))
                         if result.returncode != 0:
                             log.write(f"[:!{result.returncode}] {archiver.error_message(result.returncode)}; previous archive retained")
                             highest = max(highest, abs(result.returncode))
@@ -1953,11 +2145,11 @@ def archive_family_name(file_name: str, extensions: Iterable[str]) -> str | None
     if numbered and any(numbered[1].casefold().endswith(f".{extension}") for extension in extensions):
         return numbered[1]
     if "rar" in extensions:
-        part = re.fullmatch(r"(.+)\.part\d+\.rar", file_name, re.IGNORECASE)
+        part = re.fullmatch(r"(.+)\.part\d+\.rar", file_name, re.IGNORECASE if os.name == "nt" else 0)
         if part:
             return f"{part[1]}.rar"
     if "zip" in extensions:
-        part = re.fullmatch(r"(.+)\.z\d+", file_name, re.IGNORECASE)
+        part = re.fullmatch(r"(.+)\.z\d+", file_name, re.IGNORECASE if os.name == "nt" else 0)
         if part:
             return f"{part[1]}.zip"
     if any(file_name.casefold().endswith(f".{extension}") for extension in extensions):
@@ -1983,11 +2175,11 @@ def collect_archive_problems(
         extensions.update(archiver.extension.casefold() for archiver in archivers.values())
         for entries in state["sources"].values():
             for entry in entries.values():
-                key = entry["archive"].casefold()
+                key = file_name_key(entry["archive"])
                 records.setdefault(key, []).append(entry)
                 extensions.add(Path(entry["archive"]).suffix.removeprefix(".").casefold())
                 for name in entry.get("artifacts", {}):
-                    artifact_owners.setdefault(name.casefold(), set()).add(key)
+                    artifact_owners.setdefault(file_name_key(name), set()).add(key)
     except (OSError, ValueError, TypeError, KeyError) as error:
         raise ArcTreeError(f'Cannot inspect backup state "{state_path}": {error}', ExitCode.BACKUP_STATE_ERROR) from error
 
@@ -1995,11 +2187,11 @@ def collect_archive_problems(
     display_names = {key: entries[0]["archive"] for key, entries in records.items()}
     conflicts: set[str] = set()
     try:
-        candidates = sorted(destination.iterdir(), key=lambda path: path.name.casefold())
+        candidates = sorted(destination.iterdir(), key=lambda path: file_name_key(path.name))
     except OSError as error:
         raise ArcTreeError(f'Cannot inspect archive directory "{destination}": {error}', ExitCode.BACKUP_STATE_ERROR) from error
     for path in candidates:
-        name = path.name.casefold()
+        name = file_name_key(path.name)
         if name in {STATE_FILENAME, STATE_BACKUP_FILENAME, ".arctree-state.lock"}:
             continue
         owners = set(artifact_owners.get(name, ()))
@@ -2009,8 +2201,8 @@ def collect_archive_problems(
             family = archive_family_name(path.name, extensions)
             if family is None:
                 continue
-            owners.add(family.casefold())
-            display_names.setdefault(family.casefold(), family)
+            owners.add(file_name_key(family))
+            display_names.setdefault(file_name_key(family), family)
         if len(owners) > 1:
             conflicts.update(owners)
         try:
@@ -2042,7 +2234,7 @@ def collect_archive_problems(
         if entries and not files:
             issues.append(("MISSING", "No archive files found"))
         elif len(entries) == 1:
-            expected = {name.casefold(): (name, metadata) for name, metadata in entries[0].get("artifacts", {}).items()}
+            expected = {file_name_key(name): (name, metadata) for name, metadata in entries[0].get("artifacts", {}).items()}
             if not expected:
                 issues.append(("UNVERIFIED", "No saved archive metadata to compare"))
             else:
@@ -2103,12 +2295,12 @@ def run_status(
         try:
             # A tracked custom extension may no longer be present in the current config.
             state = snapshot.state
-            tracked_names = {name.casefold() for entries in state["sources"].values()
+            tracked_names = {file_name_key(name) for entries in state["sources"].values()
                              for entry in entries.values()
                              for name in (entry["archive"], *entry.get("artifacts", {}))}
             tracked_extensions = {Path(entry["archive"]).suffix for entries in state["sources"].values()
                                   for entry in entries.values()}
-            if (report_path.name.casefold() in tracked_names
+            if (file_name_key(report_path.name) in tracked_names
                     or archive_family_name(report_path.name, tracked_extensions) is not None):
                 raise ArcTreeError("Report must not overwrite an archive", ExitCode.INVALID_ARGUMENTS)
             report_path.write_text(report, encoding="utf-8")
@@ -2143,7 +2335,7 @@ def cleanup_path_stat(path: Path):
 
 def cleanup_artifacts(destination: Path, names: Sequence[str]) -> dict:
     artifacts = {}
-    for path in sorted(destination.iterdir(), key=lambda item: item.name.casefold()):
+    for path in sorted(destination.iterdir(), key=lambda item: file_name_key(item.name)):
         if any(is_archive_artifact(name, path.name) for name in names):
             value = cleanup_path_stat(path)
             if not stat_module.S_ISREG(value.st_mode):
@@ -2157,7 +2349,7 @@ def cleanup_work_files(directory: Path) -> list[Path]:
     files = []
     pending = [directory]
     while pending:
-        for path in sorted(pending.pop().iterdir(), key=lambda item: item.name.casefold()):
+        for path in sorted(pending.pop().iterdir(), key=lambda item: file_name_key(item.name)):
             value = path.lstat()
             linked = (stat_module.S_ISLNK(value.st_mode)
                       or getattr(value, "st_file_attributes", 0) & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
@@ -2178,9 +2370,9 @@ def plan_archive_cleanup(destination: Path, state: dict) -> tuple[list[CleanupAc
         owner = (scope, relative)
         for name in (entry["archive"], *(operation["archive"]
                      for operation in entry.get("work_directories", {}).values())):
-            archive_owners.setdefault(name.casefold(), set()).add(owner)
+            archive_owners.setdefault(file_name_key(name), set()).add(owner)
         for name in entry.get("work_directories", {}):
-            work_owners.setdefault(name.casefold(), set()).add(owner)
+            work_owners.setdefault(file_name_key(name), set()).add(owner)
     actions, warnings = [], []
     for scope, relative, entry in records:
         work = entry.get("work_directories", {})
@@ -2191,18 +2383,18 @@ def plan_archive_cleanup(destination: Path, state: dict) -> tuple[list[CleanupAc
         conflict = any(owners != {owner} and any(
             is_archive_artifact(name, other) or is_archive_artifact(other, name) for name in names)
             for other, owners in archive_owners.items())
-        conflict = conflict or any(work_owners[name.casefold()] != {owner} for name in work)
+        conflict = conflict or any(work_owners[file_name_key(name)] != {owner} for name in work)
         if conflict:
             warnings.append(f'Conflicting ownership; archive and state left unchanged: "{destination / entry["archive"]}"')
             continue
         observed = cleanup_artifacts(destination, names)
         primary = {name: value for name, value in observed.items() if is_archive_artifact(entry["archive"], name)}
         expected = entry.get("artifacts", {})
-        primary_metadata = {name.casefold(): value for name, value in primary.items()}
-        expected_metadata = {name.casefold(): value for name, value in expected.items()}
+        primary_metadata = {file_name_key(name): value for name, value in primary.items()}
+        expected_metadata = {file_name_key(name): value for name, value in expected.items()}
         verified = bool(expected) and all(primary_metadata.get(name) == value for name, value in expected_metadata.items())
         keep_files = tuple(destination / name for name in observed
-                           if not entry.get("pending") or verified and name.casefold() in expected_metadata)
+                           if not entry.get("pending") or verified and file_name_key(name) in expected_metadata)
         move_files = tuple(destination / name for name in observed if destination / name not in keep_files)
         work_paths, work_files = [], []
         for name in work:
@@ -2218,8 +2410,8 @@ def plan_archive_cleanup(destination: Path, state: dict) -> tuple[list[CleanupAc
         kind = ("KEEP" if verified else "QUARANTINE" if observed else "FORGET") if entry.get("pending") else "WORK"
         actions.append(CleanupAction(scope, relative, entry["archive"], kind, names, observed,
                                      keep_files, move_files, tuple(work_paths), tuple(work_files)))
-    for path in sorted(destination.iterdir(), key=lambda item: item.name.casefold()):
-        if (path.name.casefold().startswith(WORK_PREFIX) and path.name.casefold() not in work_owners
+    for path in sorted(destination.iterdir(), key=lambda item: file_name_key(item.name)):
+        if (file_name_key(path.name).startswith(WORK_PREFIX) and file_name_key(path.name) not in work_owners
                 and not path.is_file()):
             warnings.append(f'Working path has no saved operation association; left unchanged: "{path}"')
     return actions, warnings
@@ -2467,6 +2659,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ExitCode.INVALID_ARGUMENTS,
             )
 
+        archiver = archivers[arguments.archiver]
+
         if arguments.store_only is not None and not arguments.store_only.strip():
             raise ArcTreeError(
                 "--store-only requires a non-empty list of file types",
@@ -2487,7 +2681,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_source_and_destination(source, destination)
         validate_unique_source_namespaces(sources)
         incremental = bool(arguments.incremental or arguments.rebuild or arguments.verify_content
-                           or arguments.fft or arguments.group_size is not None)
+                           or arguments.fft or arguments.group_size is not None or archiver.backend == "tar.zst")
         validate_backup_destination(destination, incremental=incremental)
 
         common_rules = load_ignore_rules(arguments.exclude_from) if arguments.exclude_from else ()
@@ -2495,7 +2689,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             source: (*load_ignore_rules(source / ".arctreeignore", optional=True), *common_rules)
             for source in sources
         }
-        archiver = archivers[arguments.archiver]
         if arguments.group_size is not None and archiver.recursive_arguments is None:
             raise ArcTreeError(
                 f'Archiver "{archiver.name}" needs recursive_arguments in the configuration for --group-size',
@@ -2516,7 +2709,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         *archiver.recursive_arguments, archiver.store_only + arguments.store_only,
                     ) if archiver.recursive_arguments is not None else None,
                 )
-        executable = resolve_executable(archiver.executable)
+        executable = resolve_archiver(archiver)
         invocation = [sys.argv[0], *(argv if argv is not None else sys.argv[1:])]
         highest_return_code = 0
         for source_number, source in enumerate(sources, start=1):
