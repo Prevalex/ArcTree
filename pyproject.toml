@@ -12,15 +12,18 @@ dependencies = []
 dynamic = ["optional-dependencies"]
 
 [project.scripts]
-arctree = "ArcTree:run_cli"
-arcrepack = "ArcRePack:run_cli"
-arctree-rename-slash = "RenameArchiveSlash:run_cli"
+arctree = "arctree.backup:run_cli"
+arcrepack = "arctree.repack:run_cli"
+arctree-rename-slash = "arctree.rename_slash:run_cli"
 
 [project.urls]
 Repository = "https://github.com/Prevalex/ArcTree"
 
 [tool.setuptools]
-py-modules = ["ArcTree", "ArcRePack", "archive_common", "RenameArchiveSlash"]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.setuptools.dynamic.optional-dependencies]
 tar-zst = {file = ["requirements-tar-zst.txt"]}

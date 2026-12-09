@@ -15,8 +15,8 @@ from io import StringIO
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest.mock import patch
 
-import ArcTree
-import RenameArchiveSlash
+from arctree import backup as ArcTree
+from arctree import rename_slash as RenameArchiveSlash
 
 
 def directory_snapshot(directory: Path) -> dict:
@@ -125,7 +125,7 @@ class ConfigTests(unittest.TestCase):
     def test_export_defaults_without_archiving(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "export.json"
-            with patch("ArcTree.run_backup") as backup, redirect_stdout(StringIO()):
+            with patch("arctree.backup.run_backup") as backup, redirect_stdout(StringIO()):
                 self.assertEqual(0, ArcTree.main(["backup", "--export-config", str(config_path)]))
             backup.assert_not_called()
             self.assertEqual(ArcTree.DEFAULT_CONFIG, json.loads(config_path.read_text(encoding="utf-8")))
@@ -137,7 +137,7 @@ class ConfigTests(unittest.TestCase):
     def test_export_default_path_and_preserve_existing_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config_path = Path(directory) / "ArcTree.json"
-            with patch("ArcTree.DEFAULT_CONFIG_PATH", config_path), redirect_stdout(StringIO()):
+            with patch("arctree.backup.DEFAULT_CONFIG_PATH", config_path), redirect_stdout(StringIO()):
                 self.assertEqual(0, ArcTree.main(["backup", "--export-config"]))
             config_path.write_text("custom content", encoding="utf-8")
             with self.assertRaises(ArcTree.ArcTreeError):
@@ -175,8 +175,8 @@ class TarZstdTests(unittest.TestCase):
     def backup(self, *options):
         output = StringIO()
         with redirect_stdout(output), redirect_stderr(output), \
-                patch("ArcTree.resolve_executable", side_effect=AssertionError("external executable lookup")), \
-                patch("ArcTree.subprocess.Popen", side_effect=AssertionError("external process")):
+                patch("arctree.backup.resolve_executable", side_effect=AssertionError("external executable lookup")), \
+                patch("arctree.backup.subprocess.Popen", side_effect=AssertionError("external process")):
             result = ArcTree.main(["backup", str(self.source), str(self.destination),
                                    "--config", str(self.config_path), "--archiver", "tar.zst", *options])
         return result, output.getvalue()
@@ -213,7 +213,7 @@ class TarZstdTests(unittest.TestCase):
                 self.destination.mkdir()
                 options = ("--group-size", "1MB") if grouped else ()
                 before = directory_snapshot(self.destination)
-                with patch("ArcTree.write_tar_zst", side_effect=AssertionError("writing during preview")):
+                with patch("arctree.backup.write_tar_zst", side_effect=AssertionError("writing during preview")):
                     code, output = self.backup(*options, "--dry-run")
                 self.assertEqual(0, code)
                 self.assertIn("[CREATE]", output)
@@ -245,7 +245,7 @@ class TarZstdTests(unittest.TestCase):
         self.assertIn("[SKIP]", output)
         self.assertNotIn("[REBUILD]", output)
         self.assertEqual(before, directory_snapshot(self.destination))
-        with patch("ArcTree.write_tar_zst", side_effect=AssertionError("unchanged archive rewritten")):
+        with patch("arctree.backup.write_tar_zst", side_effect=AssertionError("unchanged archive rewritten")):
             self.assertEqual(0, self.backup("--group-size", "1MB")[0])
         self.assertEqual(original, {path.name: (path.read_bytes(), path.stat().st_mtime_ns)
                                    for path in self.destination.glob("*.tar.zst")})
@@ -274,7 +274,7 @@ class TarZstdTests(unittest.TestCase):
                     job.archive_path.write_bytes(b"partial frame")
                     raise failure
 
-                with patch("ArcTree.write_tar_zst", side_effect=fail):
+                with patch("arctree.backup.write_tar_zst", side_effect=fail):
                     if isinstance(failure, KeyboardInterrupt):
                         with self.assertRaises(KeyboardInterrupt):
                             self.backup()
@@ -383,7 +383,7 @@ class IgnoreTests(unittest.TestCase):
             (source / ".arctreeignore").write_text("*.tmp", encoding="utf-8")
             common = root / "common.ignore"
             common.write_text("cache/", encoding="utf-8")
-            with patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_backup", return_value=0) as backup:
+            with patch("arctree.backup.resolve_executable", return_value=Path(sys.executable)), patch("arctree.backup.run_backup", return_value=0) as backup:
                 self.assertEqual(0, ArcTree.main(["backup", str(source), str(destination), "--exclude-from", str(common)]))
             self.assertEqual(2, len(backup.call_args.kwargs["ignore_rules"]))
 
@@ -462,7 +462,7 @@ class InterruptTests(unittest.TestCase):
                     self.assertEqual(installed, {registered: signal.getsignal(registered) for registered in signals})
                     signal.raise_signal(signum)
             errors = StringIO()
-            with self.subTest(signum=signum), patch("ArcTree.main", interrupted_command), redirect_stderr(errors):
+            with self.subTest(signum=signum), patch("arctree.backup.main", interrupted_command), redirect_stderr(errors):
                 self.assertEqual(130, ArcTree.run_cli([]))
             self.assertIn("Interrupted by user", errors.getvalue())
             self.assertNotIn("Traceback", errors.getvalue())
@@ -471,15 +471,15 @@ class InterruptTests(unittest.TestCase):
     def test_normal_and_argument_error_exits_restore_existing_signal_handlers(self):
         signals = [signal.SIGINT] + ([signal.SIGBREAK] if hasattr(signal, "SIGBREAK") else [])
         previous = {signum: signal.getsignal(signum) for signum in signals}
-        with patch("ArcTree.main", return_value=17):
+        with patch("arctree.backup.main", return_value=17):
             self.assertEqual(17, ArcTree.run_cli([]))
-        with patch("ArcTree.main", side_effect=SystemExit(2)), self.assertRaises(SystemExit) as raised:
+        with patch("arctree.backup.main", side_effect=SystemExit(2)), self.assertRaises(SystemExit) as raised:
             ArcTree.run_cli([])
         self.assertEqual(2, raised.exception.code)
         self.assertEqual(previous, {signum: signal.getsignal(signum) for signum in signals})
 
     def test_interrupted_archiver_is_killed_and_waited_for_before_unlocking_destination(self):
-        with tempfile.TemporaryDirectory() as directory, patch("ArcTree.subprocess.Popen") as launch:
+        with tempfile.TemporaryDirectory() as directory, patch("arctree.backup.subprocess.Popen") as launch:
             destination = Path(directory)
             lock = destination / ".arctree-state.lock"
             process = launch.return_value.__enter__.return_value
@@ -629,7 +629,7 @@ class StatusTests(unittest.TestCase):
     def test_metadata_report_needs_no_sources_or_archiver_and_can_be_saved_as_utf8(self) -> None:
         self.archive("\u0430\u0440\u0445\u0438\u0432.rar")
         report_path = self.destination / "report.txt"
-        with patch("ArcTree.resolve_executable") as resolve, patch("ArcTree.run_archiver") as launch, patch.object(Path, "walk") as walk:
+        with patch("arctree.backup.resolve_executable") as resolve, patch("arctree.backup.run_archiver") as launch, patch.object(Path, "walk") as walk:
             result, report = self.status("--report", str(report_path))
         self.assertEqual(1, result)
         self.assertEqual(report, report_path.read_text(encoding="utf-8"))
@@ -735,9 +735,9 @@ class ArchiveCleanupTests(unittest.TestCase):
 
     def cleanup(self, *, dry_run=False, force=False):
         output = StringIO()
-        with redirect_stdout(output), patch("ArcTree.resolve_executable", side_effect=AssertionError("native tools are unnecessary")), \
-                patch("ArcTree.load_archiver_configs", side_effect=AssertionError("cleanup needs no config")), \
-                patch("ArcTree.run_archiver", side_effect=AssertionError("archiver launched")):
+        with redirect_stdout(output), patch("arctree.backup.resolve_executable", side_effect=AssertionError("native tools are unnecessary")), \
+                patch("arctree.backup.load_archiver_configs", side_effect=AssertionError("cleanup needs no config")), \
+                patch("arctree.backup.run_archiver", side_effect=AssertionError("archiver launched")):
             code = ArcTree.main(["archive", "cleanup", str(self.destination), "--unfinished",
                                  *(["--dry-run"] if dry_run else []), *(["--force"] if force else [])])
         return code, output.getvalue()
@@ -755,7 +755,7 @@ class ArchiveCleanupTests(unittest.TestCase):
                 patch.object(Path, "mkdir", side_effect=AssertionError("directory created")), \
                 patch.object(Path, "rename", side_effect=AssertionError("file moved")), \
                 patch.object(Path, "unlink", side_effect=AssertionError("file deleted")), \
-                patch("ArcTree.save_backup_state", side_effect=AssertionError("state saved")):
+                patch("arctree.backup.save_backup_state", side_effect=AssertionError("state saved")):
             result = self.cleanup(dry_run=True, force=force)
         self.assertEqual(before, directory_snapshot(self.destination))
         return result
@@ -876,7 +876,7 @@ class ArchiveCleanupTests(unittest.TestCase):
         lock = self.destination / ArcTree.LOCK_FILENAME
         lock.write_text("pid=19376\n", encoding="utf-8")
         errors = StringIO()
-        with patch("ArcTree.process_is_running", return_value=False), redirect_stderr(errors), \
+        with patch("arctree.backup.process_is_running", return_value=False), redirect_stderr(errors), \
                 self.assertRaises(SystemExit) as raised:
             self.cleanup()
         self.assertEqual(108, raised.exception.code)
@@ -888,7 +888,7 @@ class ArchiveCleanupTests(unittest.TestCase):
         self.record("missing.rar")
         lock = self.destination / ArcTree.LOCK_FILENAME
         lock.write_text("pid=19376\n", encoding="utf-8")
-        with patch("ArcTree.process_is_running", return_value=False):
+        with patch("arctree.backup.process_is_running", return_value=False):
             code, report = self.preview(force=True)
             self.assertEqual(0, code)
             self.assertIn("[UNLOCK] Would reclaim", report)
@@ -915,7 +915,7 @@ class ArchiveCleanupTests(unittest.TestCase):
         for contents in ("", "owner unknown", "pid=0\n", f"pid=19376\nhost={remote_host}\n", "pid=19376\n"):
             lock.write_text(contents, encoding="utf-8")
             before = directory_snapshot(self.destination)
-            with self.subTest(contents=contents), patch("ArcTree.process_is_running", side_effect=PermissionError("access denied")), \
+            with self.subTest(contents=contents), patch("arctree.backup.process_is_running", side_effect=PermissionError("access denied")), \
                     redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
                 self.cleanup(force=True)
             self.assertEqual(108, raised.exception.code)
@@ -925,7 +925,7 @@ class ArchiveCleanupTests(unittest.TestCase):
         lock = self.destination / ArcTree.LOCK_FILENAME
         lock.write_text("pid=19376\n", encoding="utf-8")
         before = directory_snapshot(self.destination)
-        with patch("ArcTree.process_is_running", side_effect=[False, True]), \
+        with patch("arctree.backup.process_is_running", side_effect=[False, True]), \
                 redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
             self.cleanup(force=True)
         self.assertEqual(108, raised.exception.code)
@@ -937,7 +937,7 @@ class ArchiveCleanupTests(unittest.TestCase):
         before = directory_snapshot(self.destination)
         errors = StringIO()
         with lock.open("r+", encoding="utf-8") as holder, ArcTree.exclusive_backup_lock(holder), \
-                patch("ArcTree.process_is_running", return_value=False), redirect_stderr(errors), \
+                patch("arctree.backup.process_is_running", return_value=False), redirect_stderr(errors), \
                 self.assertRaises(SystemExit) as raised:
             self.cleanup(force=True)
         self.assertEqual(108, raised.exception.code)
@@ -951,7 +951,7 @@ class ArchiveCleanupTests(unittest.TestCase):
             path.write_text("{corrupt", encoding="utf-8")
         lock = self.destination / ArcTree.LOCK_FILENAME
         lock.write_text("pid=19376\n", encoding="utf-8")
-        with patch("ArcTree.process_is_running", return_value=False), redirect_stderr(StringIO()), \
+        with patch("arctree.backup.process_is_running", return_value=False), redirect_stderr(StringIO()), \
                 self.assertRaises(SystemExit) as raised:
             self.cleanup(force=True)
         self.assertEqual(108, raised.exception.code)
@@ -1003,7 +1003,7 @@ class ArchiveCleanupTests(unittest.TestCase):
     def test_failed_state_save_keeps_quarantined_files_and_allows_forgetting_the_missing_record(self):
         archive = self.archive("unfinished.rar")
         self.record(archive.name)
-        with patch("ArcTree.save_backup_state", side_effect=OSError("state locked")), \
+        with patch("arctree.backup.save_backup_state", side_effect=OSError("state locked")), \
                 redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
             self.cleanup()
         self.assertEqual(108, raised.exception.code)
@@ -1057,7 +1057,7 @@ class ArchiveCleanupTests(unittest.TestCase):
             archive.write_bytes(b"changed during planning")
             return plan
 
-        with patch("ArcTree.plan_archive_cleanup", change_archive), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+        with patch("arctree.backup.plan_archive_cleanup", change_archive), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
             self.cleanup()
         self.assertEqual(108, raised.exception.code)
         self.assertEqual(b"changed during planning", archive.read_bytes())
@@ -1083,8 +1083,8 @@ class StoreOnlyTests(unittest.TestCase):
         stderr = StringIO()
         stdout = StringIO()
         with (
-            patch("ArcTree.resolve_executable", return_value=Path(sys.executable)),
-            patch("ArcTree.run_archiver", side_effect=archive) as launch,
+            patch("arctree.backup.resolve_executable", return_value=Path(sys.executable)),
+            patch("arctree.backup.run_archiver", side_effect=archive) as launch,
             redirect_stderr(stderr),
             redirect_stdout(stdout),
         ):
@@ -1139,7 +1139,7 @@ class StoreOnlyTests(unittest.TestCase):
 
     def test_empty_list_is_rejected_before_archiving(self) -> None:
         for file_types in ("", "  "):
-            with self.subTest(file_types=file_types), patch("ArcTree.run_backup") as backup:
+            with self.subTest(file_types=file_types), patch("arctree.backup.run_backup") as backup:
                 with self.assertRaises(SystemExit) as raised, redirect_stderr(StringIO()):
                     self.run_main("--store-only", file_types)
                 self.assertEqual(ArcTree.ExitCode.INVALID_ARGUMENTS, raised.exception.code)
@@ -1222,8 +1222,8 @@ class EncryptionTests(unittest.TestCase):
             arguments += ["--password-file", str(self.password_file)]
         output = StringIO()
         with redirect_stdout(output), redirect_stderr(output), \
-                patch("ArcTree.resolve_archiver", return_value=Path(sys.executable)), \
-                patch("ArcTree.run_archiver", side_effect=self.fake_run):
+                patch("arctree.backup.resolve_archiver", return_value=Path(sys.executable)), \
+                patch("arctree.backup.run_archiver", side_effect=self.fake_run):
             result = ArcTree.main(arguments)
         return result, output.getvalue()
 
@@ -1286,7 +1286,7 @@ class EncryptionTests(unittest.TestCase):
         sources.write_text(str(other) + "\n" + str(self.source), encoding="utf-8")
         previous = directory_snapshot(self.destination)
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
-                patch("ArcTree.resolve_archiver") as resolve, self.assertRaises(SystemExit) as raised:
+                patch("arctree.backup.resolve_archiver") as resolve, self.assertRaises(SystemExit) as raised:
             ArcTree.main(["backup", "@" + str(sources), str(self.destination), "--incremental"])
         self.assertEqual(101, raised.exception.code)
         resolve.assert_not_called()
@@ -1445,7 +1445,7 @@ class EncryptionTests(unittest.TestCase):
                 destination.mkdir()
                 arguments = ["backup", str(self.source), str(destination), "--archiver", name,
                              "--config", str(config_path), "--password-file", str(self.password_file)]
-                with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=quiet_run):
+                with redirect_stdout(StringIO()), patch("arctree.backup.run_archiver", side_effect=quiet_run):
                     self.assertEqual(0, ArcTree.main(arguments))
                     self.assertEqual(0, ArcTree.main(arguments))
                 archive = destination / ("Source." + configs[name].extension)
@@ -1454,7 +1454,7 @@ class EncryptionTests(unittest.TestCase):
                 checked_state = ArcTree.load_backup_state(destination / ArcTree.STATE_FILENAME)
                 self.password_file.write_text("An incorrect public password", encoding="utf-8")
                 with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
-                        patch("ArcTree.run_archiver", side_effect=quiet_run), self.assertRaises(SystemExit) as raised:
+                        patch("arctree.backup.run_archiver", side_effect=quiet_run), self.assertRaises(SystemExit) as raised:
                     ArcTree.main(arguments)
                 self.assertEqual(108, raised.exception.code)
                 self.assertEqual(checked_state, ArcTree.load_backup_state(destination / ArcTree.STATE_FILENAME))
@@ -1477,7 +1477,7 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(19, ArcTree.windows_command_length(["tool", "a b", 'a"b', "\U0001f600"]))
 
     def test_windows_limit_includes_the_final_nul_and_prevents_process_creation(self):
-        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system, patch("ArcTree.subprocess.Popen") as launch:
+        with patch("arctree.backup.os", wraps=ArcTree.os) as operating_system, patch("arctree.backup.subprocess.Popen") as launch:
             operating_system.name = "nt"
             ArcTree.validate_command_length(["x" * 32766])
             for argument, length in (("x" * 32767, 32768), ("\U0001f600" * 16384, 32769)):
@@ -1491,7 +1491,7 @@ class CommandLineTests(unittest.TestCase):
     def test_legacy_commands_keep_short_explicit_arguments_but_reject_oversized_input(self):
         archiver = ArcTree.ArchiverConfig("custom", "tool", "arc", ("update",), "*", None, {})
         job = ArcTree.ArchiveJob(Path.cwd(), Path("test.arc"), "*", (".\\one.txt",))
-        with patch("ArcTree.create_work_directory") as create, patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+        with patch("arctree.backup.create_work_directory") as create, patch("arctree.backup.os", wraps=ArcTree.os) as operating_system:
             operating_system.name = "nt"
             with ArcTree.prepared_command(Path("tool"), archiver, job) as command:
                 self.assertEqual(["tool", "update", "test.arc", ".\\one.txt"], command)
@@ -1543,7 +1543,7 @@ class GroupingTests(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0)
 
     def backup(self, **options):
-        with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=self.fake_run):
+        with redirect_stdout(StringIO()), patch("arctree.backup.run_archiver", side_effect=self.fake_run):
             return ArcTree.run_incremental_backup(
                 self.source, self.destination, self.archiver, Path(sys.executable),
                 use_slash=False, invocation=["ArcTree.py"], **options,
@@ -1850,7 +1850,7 @@ class GroupingTests(unittest.TestCase):
                     copies.append(Path(command[-2]).exists())
                     return subprocess.run(command, cwd=cwd, capture_output=True, timeout=30)
 
-                with patch("ArcTree.run_archiver", side_effect=run) as launch:
+                with patch("arctree.backup.run_archiver", side_effect=run) as launch:
                     self.assertEqual(0, backup())
                     self.assertEqual(1, launch.call_count)
                     launch.reset_mock()
@@ -1888,7 +1888,7 @@ class GroupingTests(unittest.TestCase):
                 destination = self.root / ("Incremental" if incremental else "Normal")
                 destination.mkdir()
                 runner = ArcTree.run_incremental_backup if incremental else ArcTree.run_backup
-                with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=self.fake_run) as launch:
+                with redirect_stdout(StringIO()), patch("arctree.backup.run_archiver", side_effect=self.fake_run) as launch:
                     self.assertEqual(0, runner(self.source, destination, self.archiver, Path(sys.executable),
                         use_slash=False, invocation=["ArcTree.py"], ignore_rules=rules))
                 self.assertEqual(1, launch.call_count)
@@ -1901,8 +1901,8 @@ class GroupingTests(unittest.TestCase):
                 self.assertLess(max(map(len, journal.splitlines())), 2000)
                 self.assertFalse(list(destination.rglob(ArcTree.FILE_LIST_PREFIX + "*")))
                 before = directory_snapshot(destination)
-                with redirect_stdout(StringIO()) as output, patch("ArcTree.run_archiver") as launch, \
-                        patch("ArcTree.create_work_directory", side_effect=AssertionError("write during dry run")):
+                with redirect_stdout(StringIO()) as output, patch("arctree.backup.run_archiver") as launch, \
+                        patch("arctree.backup.create_work_directory", side_effect=AssertionError("write during dry run")):
                     self.assertEqual(0, runner(self.source, destination, self.archiver, Path(sys.executable),
                         use_slash=False, invocation=["ArcTree.py"], ignore_rules=rules, dry_run=True,
                         **({"rebuild": True} if incremental else {})))
@@ -1916,7 +1916,7 @@ class GroupingTests(unittest.TestCase):
         ignore = self.root / "ignore"
         ignore.write_text("*.tmp\n", encoding="utf-8")
         rules = ArcTree.load_ignore_rules(ignore)
-        with patch("ArcTree.uses_file_list", return_value=False):
+        with patch("arctree.backup.uses_file_list", return_value=False):
             self.assertEqual(0, self.backup(ignore_rules=rules))
         with patch.object(self, "fake_run", wraps=self.fake_run) as launch:
             self.assertEqual(0, self.backup(ignore_rules=rules))
@@ -1931,7 +1931,7 @@ class GroupingTests(unittest.TestCase):
         archiver = replace(self.archiver, recursive_arguments=("tree", "x" * 32767))
         job = ArcTree.ArchiveJob(self.source, self.destination / "test.arc", "*", (".\\Source\\keep.txt",))
         before = directory_snapshot(self.destination)
-        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+        with patch("arctree.backup.os", wraps=ArcTree.os) as operating_system:
             operating_system.name = "nt"
             with self.assertRaises(ArcTree.ArcTreeError) as raised:
                 ArcTree.preview_command(Path(sys.executable), archiver, job, staged=True)
@@ -1955,7 +1955,7 @@ class GroupingTests(unittest.TestCase):
         self.assertEqual(0, self.backup(group_size=3))
         self.assertFalse(child_archive.exists())
         self.assertEqual(2, len(json.loads(parent_archive.read_text())))
-        with patch("ArcTree.run_archiver") as launch, redirect_stdout(StringIO()):
+        with patch("arctree.backup.run_archiver") as launch, redirect_stdout(StringIO()):
             self.assertEqual(0, ArcTree.run_incremental_backup(
                 self.source, self.destination, self.archiver, Path(sys.executable),
                 use_slash=False, invocation=["ArcTree.py"], group_size=3))
@@ -1976,7 +1976,7 @@ class GroupingTests(unittest.TestCase):
         self.write("Small/Nested/b.txt")
         self.assertEqual(0, self.backup())
         previous = {path: path.read_bytes() for path in self.destination.glob("*.arc")}
-        with patch("ArcTree.run_archiver", return_value=subprocess.CompletedProcess([], 2)), redirect_stdout(StringIO()):
+        with patch("arctree.backup.run_archiver", return_value=subprocess.CompletedProcess([], 2)), redirect_stdout(StringIO()):
             self.assertEqual(2, ArcTree.run_incremental_backup(
                 self.source, self.destination, self.archiver, Path(sys.executable),
                 use_slash=False, invocation=["ArcTree.py"], group_size=3))
@@ -1994,10 +1994,10 @@ class GroupingTests(unittest.TestCase):
                                (1, (("REBUILD", parent), ("CREATE", child)))):
             before = directory_snapshot(self.destination)
             output = StringIO()
-            with redirect_stdout(output), patch("ArcTree.run_archiver") as launch, \
-                    patch("ArcTree.prepared_command", side_effect=AssertionError("file list during dry run")), \
-                    patch("ArcTree.create_work_directory", side_effect=AssertionError("staging during dry run")), \
-                    patch("ArcTree.save_backup_state", side_effect=AssertionError("checkpoint during dry run")):
+            with redirect_stdout(output), patch("arctree.backup.run_archiver") as launch, \
+                    patch("arctree.backup.prepared_command", side_effect=AssertionError("file list during dry run")), \
+                    patch("arctree.backup.create_work_directory", side_effect=AssertionError("staging during dry run")), \
+                    patch("arctree.backup.save_backup_state", side_effect=AssertionError("checkpoint during dry run")):
                 self.assertEqual(0, ArcTree.run_incremental_backup(
                     self.source, self.destination, self.archiver, Path(sys.executable),
                     use_slash=False, invocation=["ArcTree.py"], group_size=size, dry_run=True))
@@ -2020,7 +2020,7 @@ class GroupingTests(unittest.TestCase):
             result = self.fake_run(command, **kwargs)
             nested.write_text("after")
             return result
-        with patch("ArcTree.run_archiver", side_effect=mutate), redirect_stdout(StringIO()):
+        with patch("arctree.backup.run_archiver", side_effect=mutate), redirect_stdout(StringIO()):
             self.assertEqual(109, ArcTree.run_incremental_backup(
                 self.source, self.destination, self.archiver, Path(sys.executable),
                 use_slash=False, invocation=["ArcTree.py"], group_size=1000))
@@ -2031,7 +2031,7 @@ class GroupingTests(unittest.TestCase):
         for value, expected in (("100MB", 100_000_000), ("100MiB", 104_857_600), ("123", 123)):
             with self.subTest(value=value):
                 self.assertEqual(expected, ArcTree.archive_size(value))
-        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_incremental_backup", return_value=0) as backup:
+        with patch("arctree.backup.load_archiver_configs", return_value={"fake": self.archiver}), patch("arctree.backup.resolve_executable", return_value=Path(sys.executable)), patch("arctree.backup.run_incremental_backup", return_value=0) as backup:
             self.assertEqual(0, ArcTree.main(["backup", str(self.source), str(self.destination),
                 "--archiver", "fake", "--group-size", "100MB", "--group-depth", "3", "--store-only", "jpg;zip"]))
         self.assertEqual(100_000_000, backup.call_args.kwargs["group_size"])
@@ -2044,7 +2044,7 @@ class GroupingTests(unittest.TestCase):
 
     def test_missing_recursive_configuration_rejects_grouping_before_launch(self) -> None:
         self.archiver = replace(self.archiver, recursive_arguments=None)
-        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), patch("ArcTree.run_archiver") as launch, redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+        with patch("arctree.backup.load_archiver_configs", return_value={"fake": self.archiver}), patch("arctree.backup.run_archiver") as launch, redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
             ArcTree.main(["backup", str(self.source), str(self.destination), "--archiver", "fake", "--group-size", "100MB"])
         self.assertEqual(101, raised.exception.code)
         launch.assert_not_called()
@@ -2100,7 +2100,7 @@ class RenameArchiveSlashTests(unittest.TestCase):
     def test_conversion_preview_leaves_names_and_both_state_copies_unchanged(self):
         before = directory_snapshot(self.destination)
         with patch.object(Path, "rename", side_effect=AssertionError("rename during preview")), \
-                patch("ArcTree.save_backup_state", side_effect=AssertionError("state written during preview")):
+                patch("arctree.backup.save_backup_state", side_effect=AssertionError("state written during preview")):
             self.assertEqual(0, self.convert(dry_run=True))
         self.assertEqual(before, directory_snapshot(self.destination))
 
@@ -2161,7 +2161,7 @@ class RenameArchiveSlashTests(unittest.TestCase):
 
 class NativePathTests(unittest.TestCase):
     def test_relative_paths_use_host_separators_and_preserve_posix_filename_characters(self):
-        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+        with patch("arctree.backup.os", wraps=ArcTree.os) as operating_system:
             operating_system.name = "posix"
             source = PurePosixPath("/home/user/Source")
             self.assertEqual("./Source/Docs/file\\name.txt",
@@ -2175,7 +2175,7 @@ class NativePathTests(unittest.TestCase):
 
     def test_case_distinct_archive_names_and_source_roots_follow_host_rules(self):
         roots = (PurePosixPath("/one/Docs"), PurePosixPath("/two/docs"))
-        with patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+        with patch("arctree.backup.os", wraps=ArcTree.os) as operating_system:
             operating_system.name = "posix"
             ArcTree.validate_unique_source_namespaces(roots)
             for nominal, other in (("Docs.tar.zst", "docs.tar.zst"), ("Docs.rar", "docs.part1.rar"),
@@ -2189,16 +2189,16 @@ class NativePathTests(unittest.TestCase):
 
     def test_unix_executable_aliases_do_not_use_exe_fallback_or_change_explicit_paths(self):
         with tempfile.TemporaryDirectory() as directory, \
-                patch("ArcTree.os", wraps=ArcTree.os) as operating_system, \
-                patch("ArcTree.Path.cwd", return_value=Path(directory)):
+                patch("arctree.backup.os", wraps=ArcTree.os) as operating_system, \
+                patch("arctree.backup.Path.cwd", return_value=Path(directory)):
             operating_system.name = "posix"
             for configured, alias in (("Rar", "rar"), ("PkZipC", "pkzipc"), ("7z", "7zz")):
-                with self.subTest(configured=configured), patch("ArcTree.shutil.which",
+                with self.subTest(configured=configured), patch("arctree.backup.shutil.which",
                         side_effect=lambda name: sys.executable if name == alias else None) as which:
                     self.assertEqual(Path(sys.executable).resolve(), ArcTree.resolve_executable(configured))
                     self.assertEqual([configured, alias], [call.args[0] for call in which.call_args_list])
             explicit = str(Path(directory) / "Rar")
-            with patch("ArcTree.shutil.which", return_value=None) as which, self.assertRaises(ArcTree.ArcTreeError):
+            with patch("arctree.backup.shutil.which", return_value=None) as which, self.assertRaises(ArcTree.ArcTreeError):
                 ArcTree.resolve_executable(explicit)
             which.assert_called_once_with(explicit)
 
@@ -2236,8 +2236,8 @@ class NativePathTests(unittest.TestCase):
             def case_insensitive_exists(path):
                 return True if path.parent == root and path.name == "docs.arc" else exists(path)
 
-            with patch("ArcTree.os", wraps=ArcTree.os) as operating_system, \
-                    patch("ArcTree.backup_marker_exists", side_effect=case_insensitive_exists):
+            with patch("arctree.backup.os", wraps=ArcTree.os) as operating_system, \
+                    patch("arctree.backup.backup_marker_exists", side_effect=case_insensitive_exists):
                 operating_system.name = "posix"
                 with self.assertRaisesRegex(ArcTree.ArcTreeError, "Filename conflict"):
                     ArcTree.find_archive_artifacts(root / "docs.arc")
@@ -2252,7 +2252,7 @@ class NativePathTests(unittest.TestCase):
             root = Path(temporary)
             config = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"]
             job = ArcTree.ArchiveJob(root, root / "test.rar", "*", ("./Source/line\nbreak.txt",))
-            with patch("ArcTree.create_work_directory", side_effect=AssertionError("creating list")):
+            with patch("arctree.backup.create_work_directory", side_effect=AssertionError("creating list")):
                 with self.assertRaisesRegex(ArcTree.ArcTreeError, "line breaks"):
                     ArcTree.preview_command(Path("rar"), config, job)
                 with self.assertRaisesRegex(ArcTree.ArcTreeError, "line breaks"):
@@ -2322,7 +2322,7 @@ class PosixNameTests(unittest.TestCase):
         job = replace(job, archive_path=self.root / "raw.tar")
         passthrough = SimpleNamespace(ZstdError=RuntimeError,
             ZstdCompressor=lambda **kwargs: SimpleNamespace(stream_writer=lambda output: nullcontext(output)))
-        with patch("ArcTree.load_zstandard", return_value=passthrough):
+        with patch("arctree.backup.load_zstandard", return_value=passthrough):
             ArcTree.write_tar_zst(config, job, source_parent=self.root)
         with tarfile.open(job.archive_path, "r:") as archive:
             contents = {member.name: archive.extractfile(member).read() for member in archive}
@@ -2467,8 +2467,8 @@ class SourceListTests(unittest.TestCase):
             )
 
             with (
-                patch("ArcTree.resolve_executable") as resolve_executable,
-                patch("ArcTree.run_backup") as run_backup,
+                patch("arctree.backup.resolve_executable") as resolve_executable,
+                patch("arctree.backup.run_backup") as run_backup,
                 self.assertRaises(SystemExit) as context,
                 redirect_stdout(StringIO()),
                 patch("sys.stderr", StringIO()),
@@ -2493,10 +2493,10 @@ class SourceListTests(unittest.TestCase):
 
             with (
                 patch(
-                    "ArcTree.resolve_executable",
+                    "arctree.backup.resolve_executable",
                     return_value=Path(sys.executable),
                 ),
-                patch("ArcTree.run_backup", side_effect=[0, 7]) as run_backup,
+                patch("arctree.backup.run_backup", side_effect=[0, 7]) as run_backup,
                 redirect_stdout(StringIO()),
             ):
                 return_code = ArcTree.main(["backup", f"@{source_list}", str(destination)])
@@ -2646,7 +2646,7 @@ class WorkDirectoryTests(unittest.TestCase):
             first.mkdir()
             marker = first / "keep.txt"
             marker.write_text("keep", encoding="utf-8")
-            with patch("ArcTree.uuid.uuid4", side_effect=[first_id, second_id]):
+            with patch("arctree.backup.uuid.uuid4", side_effect=[first_id, second_id]):
                 created = ArcTree.create_work_directory(root, prefix=".arctree-work-")
             self.assertEqual(root / f".arctree-work-{second_id.hex}", created)
             self.assertEqual("keep", marker.read_text(encoding="utf-8"))
@@ -2676,7 +2676,7 @@ class StateWriteTests(unittest.TestCase):
                         raise error
                     return real_replace(source, destination)
 
-                with patch.object(Path, "replace", briefly_locked), patch("ArcTree.time.sleep") as sleep:
+                with patch.object(Path, "replace", briefly_locked), patch("arctree.backup.time.sleep") as sleep:
                     ArcTree.save_backup_state(path, {"version": 1, "sources": {}})
                 self.assertEqual(4, attempts)
                 self.assertEqual(2, sleep.call_count)
@@ -2691,7 +2691,7 @@ class StateWriteTests(unittest.TestCase):
             path.write_text(old, encoding="utf-8")
             error = OSError("locked")
             error.winerror = 32
-            with patch.object(Path, "replace", side_effect=error) as replace, patch("ArcTree.time.sleep") as sleep:
+            with patch.object(Path, "replace", side_effect=error) as replace, patch("arctree.backup.time.sleep") as sleep:
                 with self.assertRaises(OSError):
                     ArcTree.save_backup_state(path, {"version": 1, "sources": {}})
             self.assertEqual(8, replace.call_count)
@@ -2700,7 +2700,7 @@ class StateWriteTests(unittest.TestCase):
             self.assertEqual([path], list(Path(directory).iterdir()))
 
     def test_other_errors_are_not_retried(self):
-        with patch.object(Path, "replace", side_effect=PermissionError("denied")), patch("ArcTree.time.sleep") as sleep:
+        with patch.object(Path, "replace", side_effect=PermissionError("denied")), patch("arctree.backup.time.sleep") as sleep:
             with self.assertRaises(PermissionError):
                 ArcTree.replace_with_retry(Path("source"), Path("destination"))
         sleep.assert_not_called()
@@ -2785,7 +2785,7 @@ class StateIntegrityTests(unittest.TestCase):
 
     def test_flush_failure_keeps_both_previous_copies_and_cleans_the_temporary_file(self):
         previous = self.path.read_bytes()
-        with patch("ArcTree.os.fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
+        with patch("arctree.backup.os.fsync", side_effect=OSError("disk full")), self.assertRaises(OSError):
             ArcTree.save_backup_state(self.path, self.state)
         self.assertEqual(previous, self.path.read_bytes())
         self.assertEqual(previous, self.backup.read_bytes())
@@ -2855,11 +2855,11 @@ class IncrementalTests(unittest.TestCase):
         validate = ArcTree.validate_command_length
 
         def windows_limit(command):
-            with patch("ArcTree.os", wraps=ArcTree.os) as operating_system:
+            with patch("arctree.backup.os", wraps=ArcTree.os) as operating_system:
                 operating_system.name = "nt"
                 validate(command)
 
-        with patch("ArcTree.validate_command_length", side_effect=windows_limit), patch("ArcTree.subprocess.Popen") as launch:
+        with patch("arctree.backup.validate_command_length", side_effect=windows_limit), patch("arctree.backup.subprocess.Popen") as launch:
             with self.assertRaises(ArcTree.ArcTreeError) as raised:
                 self.run_backup(dry_run=True)
             self.assertEqual(107, raised.exception.return_code)
@@ -2882,11 +2882,11 @@ class IncrementalTests(unittest.TestCase):
             return ArcTree.run_incremental_backup(self.source, self.destination, self.archiver,
                                                   Path(sys.executable), use_slash=True, invocation=["ArcTree.py"])
 
-        with redirect_stdout(StringIO()), patch("ArcTree.FULLWIDTH_SOLIDUS", "\N{DIVISION SLASH}"):
+        with redirect_stdout(StringIO()), patch("arctree.backup.FULLWIDTH_SOLIDUS", "\N{DIVISION SLASH}"):
             self.assertEqual(0, backup())
         with redirect_stdout(StringIO()):
             self.assertEqual(0, RenameArchiveSlash.rename_archive_slash(self.destination))
-        with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=AssertionError("unchanged archive rebuilt")):
+        with redirect_stdout(StringIO()), patch("arctree.backup.run_archiver", side_effect=AssertionError("unchanged archive rebuilt")):
             self.assertEqual(0, backup())
         self.assertTrue((self.destination / "Source\N{FULLWIDTH SOLIDUS}Nested.arc").exists())
 
@@ -2902,7 +2902,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertIn("[SKIP]", report)
         self.assertIn("STATE_UNPROTECTED", warnings.getvalue())
-        with redirect_stderr(StringIO()), patch("ArcTree.run_archiver") as launch:
+        with redirect_stderr(StringIO()), patch("arctree.backup.run_archiver") as launch:
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
         self.assertEqual(2, ArcTree.load_backup_state(state_path)["version"])
@@ -2921,7 +2921,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertIn("[SKIP]", report)
         self.assertIn("SHA-256 mismatch", warnings.getvalue())
-        with redirect_stderr(StringIO()), patch("ArcTree.run_archiver") as launch:
+        with redirect_stderr(StringIO()), patch("arctree.backup.run_archiver") as launch:
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
         self.assertEqual((), ArcTree.read_backup_state(state_path).issues)
@@ -2943,20 +2943,20 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(self.archive.name, operation["archive"])
             return real_run(*args, **kwargs)
 
-        with patch("ArcTree.run_archiver", check_checkpoint):
+        with patch("arctree.backup.run_archiver", check_checkpoint):
             self.assertEqual(0, self.run_backup())
 
     def test_cleanup_preserves_the_last_successful_archive_and_allows_resuming_after_a_failed_update(self):
         self.assertEqual(0, self.run_backup())
         previous = self.archive.read_bytes()
         self.file.write_text("updated after failure", encoding="utf-8")
-        with patch("ArcTree.run_archiver", side_effect=OSError("archiver interrupted")):
+        with patch("arctree.backup.run_archiver", side_effect=OSError("archiver interrupted")):
             self.assertEqual(108, self.run_backup())
         state_path = self.destination / ArcTree.STATE_FILENAME
         entry = next(iter(next(iter(ArcTree.load_backup_state(state_path)["sources"].values())).values()))
         self.assertTrue(entry["pending"])
         self.assertTrue(any((self.destination / name).is_dir() for name in entry["work_directories"]))
-        with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=AssertionError("native cleanup")):
+        with redirect_stdout(StringIO()), patch("arctree.backup.run_archiver", side_effect=AssertionError("native cleanup")):
             self.assertEqual(0, ArcTree.run_archive_cleanup(self.destination))
         self.assertEqual(previous, self.archive.read_bytes())
         self.assertEqual([], list(self.destination.glob(ArcTree.WORK_PREFIX + "*")))
@@ -2967,7 +2967,7 @@ class IncrementalTests(unittest.TestCase):
     def test_obsolete_archive_removal_retains_work_ownership_until_cleanup(self):
         self.assertEqual(0, self.run_backup())
         self.file.write_text("updated after failure", encoding="utf-8")
-        with patch("ArcTree.run_archiver", side_effect=OSError("archiver interrupted")):
+        with patch("arctree.backup.run_archiver", side_effect=OSError("archiver interrupted")):
             self.assertEqual(108, self.run_backup())
         self.file.unlink()
         code, preview = self.preview()
@@ -2989,7 +2989,7 @@ class IncrementalTests(unittest.TestCase):
         for path in (state_path, ArcTree.state_backup_path(state_path)):
             path.write_text("{corrupt", encoding="utf-8")
         before = self.archive.read_bytes()
-        with patch("ArcTree.run_archiver") as launch, self.assertRaises(ArcTree.ArcTreeError) as raised:
+        with patch("arctree.backup.run_archiver") as launch, self.assertRaises(ArcTree.ArcTreeError) as raised:
             self.run_backup()
         self.assertEqual(108, raised.exception.return_code)
         launch.assert_not_called()
@@ -3009,7 +3009,7 @@ class IncrementalTests(unittest.TestCase):
             return real_replace(source, destination)
 
         old_archive = self.archive.read_bytes()
-        with patch.object(Path, "replace", fail_primary), patch("ArcTree.run_archiver") as launch, \
+        with patch.object(Path, "replace", fail_primary), patch("arctree.backup.run_archiver") as launch, \
                 self.assertRaises(ArcTree.ArcTreeError) as raised:
             self.run_backup()
         self.assertEqual(108, raised.exception.return_code)
@@ -3033,9 +3033,9 @@ class IncrementalTests(unittest.TestCase):
 
         try:
             with redirect_stdout(output), patch.object(Path, "open", read_only), \
-                    patch("ArcTree.run_archiver") as launch, \
-                    patch("ArcTree.create_work_directory", side_effect=AssertionError("staging during dry run")), \
-                    patch("ArcTree.save_backup_state", side_effect=AssertionError("checkpoint during dry run")), \
+                    patch("arctree.backup.run_archiver") as launch, \
+                    patch("arctree.backup.create_work_directory", side_effect=AssertionError("staging during dry run")), \
+                    patch("arctree.backup.save_backup_state", side_effect=AssertionError("checkpoint during dry run")), \
                     patch.object(Path, "unlink", side_effect=AssertionError("deletion during dry run")):
                 code = runner() if runner else ArcTree.run_incremental_backup(
                     self.source, self.destination, self.archiver, Path(sys.executable),
@@ -3075,7 +3075,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertIn("CREATE=2, UPDATE=1, REBUILD=2, SKIP=2, REMOVE=1; RC=0", output)
         self.assertNotIn(untracked.name, output)
         real_run = subprocess.run
-        with patch("ArcTree.run_archiver", wraps=real_run) as launch:
+        with patch("arctree.backup.run_archiver", wraps=real_run) as launch:
             self.assertEqual(0, self.run_backup())
         self.assertEqual(5, launch.call_count)
         self.assertFalse((self.destination / "[Source][Removed].arc").exists())
@@ -3132,8 +3132,8 @@ class IncrementalTests(unittest.TestCase):
         another_format = replace(self.archiver, extension="another")
         for extra_options in ([], ["--dry-run"]):
             with self.subTest(options=extra_options), \
-                    patch("ArcTree.load_archiver_configs", return_value={"fake": another_format}), \
-                    patch("ArcTree.resolve_executable", side_effect=AssertionError("mode must be checked first")), \
+                    patch("arctree.backup.load_archiver_configs", return_value={"fake": another_format}), \
+                    patch("arctree.backup.resolve_executable", side_effect=AssertionError("mode must be checked first")), \
                     redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
                 self.preview(runner=lambda: ArcTree.main([
                     "backup", f"@{sources}", str(self.destination), "--archiver", "fake", *extra_options]))
@@ -3144,7 +3144,7 @@ class IncrementalTests(unittest.TestCase):
         for contents in ('{"version": 1, "sources": {}}', "{invalid", ""):
             state_path.write_text(contents, encoding="utf-8")
             with self.subTest(contents=contents), \
-                    patch("ArcTree.load_backup_state", side_effect=AssertionError("mode check must not parse state")), \
+                    patch("arctree.backup.load_backup_state", side_effect=AssertionError("mode check must not parse state")), \
                     self.assertRaises(ArcTree.ArcTreeError) as raised:
                 self.preview(runner=lambda: ArcTree.run_backup(
                     self.source, self.destination, self.archiver, Path(sys.executable),
@@ -3174,7 +3174,7 @@ class IncrementalTests(unittest.TestCase):
             return real_open(path, mode, *args, **kwargs)
 
         with patch.object(Path, "open", another_backup_finished), \
-                patch("ArcTree.run_archiver") as launch, self.assertRaises(ArcTree.ArcTreeError) as raised:
+                patch("arctree.backup.run_archiver") as launch, self.assertRaises(ArcTree.ArcTreeError) as raised:
             ArcTree.run_backup(self.source, self.destination, self.archiver, Path(sys.executable),
                                use_slash=False, invocation=["ArcTree.py"])
         self.assertEqual(101, raised.exception.return_code)
@@ -3195,7 +3195,7 @@ class IncrementalTests(unittest.TestCase):
             self.assertTrue(lock_path.is_file())
             return real_run(*args, **kwargs)
 
-        with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=locked_launch):
+        with redirect_stdout(StringIO()), patch("arctree.backup.run_archiver", side_effect=locked_launch):
             self.assertEqual(0, ArcTree.run_backup(
                 self.source, self.destination, self.archiver, Path(sys.executable),
                 use_slash=False, invocation=["ArcTree.py"]))
@@ -3203,7 +3203,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertFalse((self.destination / ".arctree-state.json").exists())
         self.assertEqual(0, self.run_backup())
         self.assertTrue((self.destination / ".arctree-state.json").is_file())
-        with patch("ArcTree.run_archiver") as launch:
+        with patch("arctree.backup.run_archiver") as launch:
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
 
@@ -3275,8 +3275,8 @@ class IncrementalTests(unittest.TestCase):
                 return iter([(ArcTree.ArchiveJob(self.source, self.archive, "*"), "")])
             return real_jobs(*args, **kwargs)
 
-        with patch("ArcTree.iter_archive_jobs", side_effect=change_source), \
-                patch("ArcTree.file_snapshot", return_value={"new.txt": {"size": 1, "mtime_ns": 1}}):
+        with patch("arctree.backup.iter_archive_jobs", side_effect=change_source), \
+                patch("arctree.backup.file_snapshot", return_value={"new.txt": {"size": 1, "mtime_ns": 1}}):
             code, output = self.preview()
         self.assertEqual(109, code)
         self.assertNotIn("[REMOVE]", output)
@@ -3297,8 +3297,8 @@ class IncrementalTests(unittest.TestCase):
         source_list.write_text("Source\nOther\n", encoding="utf-8")
         arguments = ["backup", f"@{source_list}", str(self.destination), "--archiver", "fake",
                      "--square", "--incremental", "--dry-run"]
-        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), \
-                patch("ArcTree.resolve_executable", return_value=Path(sys.executable)):
+        with patch("arctree.backup.load_archiver_configs", return_value={"fake": self.archiver}), \
+                patch("arctree.backup.resolve_executable", return_value=Path(sys.executable)):
             code, output = self.preview(runner=lambda: ArcTree.main(arguments))
         self.assertEqual(0, code)
         self.assertIn(f'[CREATE] "{self.archive}"', output)
@@ -3310,8 +3310,8 @@ class IncrementalTests(unittest.TestCase):
             self.preview(runner=lambda: ArcTree.main(["backup", "--dry-run", "--export-config", str(exported)]))
         self.assertEqual(101, raised.exception.code)
         self.assertFalse(exported.exists())
-        with patch("ArcTree.load_archiver_configs", return_value={"fake": self.archiver}), \
-                patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), \
+        with patch("arctree.backup.load_archiver_configs", return_value={"fake": self.archiver}), \
+                patch("arctree.backup.resolve_executable", return_value=Path(sys.executable)), \
                 patch.object(Path, "walk", side_effect=PermissionError("unreadable subtree")), \
                 redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
             self.preview(runner=lambda: ArcTree.main([
@@ -3321,7 +3321,7 @@ class IncrementalTests(unittest.TestCase):
     def test_repeat_skips_archiver_and_preserves_archive(self):
         self.assertEqual(0, self.run_backup())
         stat = self.archive.stat()
-        with patch("ArcTree.run_archiver") as launch:
+        with patch("arctree.backup.run_archiver") as launch:
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
         self.assertEqual(stat.st_mtime_ns, self.archive.stat().st_mtime_ns)
@@ -3350,12 +3350,12 @@ class IncrementalTests(unittest.TestCase):
         for path in (self.file, self.archive):
             stat = path.stat()
             os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_500_000_000))
-        with patch("ArcTree.run_archiver") as launch:
+        with patch("arctree.backup.run_archiver") as launch:
             self.assertEqual(0, self.run_backup(fft=True))
         launch.assert_not_called()
         self.assertEqual(original_state, state_path.read_bytes())
         # Strict mode still notices the difference; enabling FFT didn't move the baseline.
-        with patch("ArcTree.run_archiver", wraps=subprocess.run) as launch:
+        with patch("arctree.backup.run_archiver", wraps=subprocess.run) as launch:
             self.assertEqual(0, self.run_backup())
         launch.assert_called_once()
 
@@ -3367,7 +3367,7 @@ class IncrementalTests(unittest.TestCase):
             stat = self.file.stat()
             os.utime(self.file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
             return result
-        with patch("ArcTree.run_archiver", side_effect=change_timestamp):
+        with patch("arctree.backup.run_archiver", side_effect=change_timestamp):
             self.assertEqual(109, self.run_backup(fft=True))
         self.assertFalse(self.archive.exists())
 
@@ -3385,12 +3385,12 @@ class IncrementalTests(unittest.TestCase):
                     raise error
             return real_replace(source, destination)
 
-        with patch.object(Path, "replace", locked_checkpoint), patch("ArcTree.time.sleep"):
+        with patch.object(Path, "replace", locked_checkpoint), patch("arctree.backup.time.sleep"):
             self.assertEqual(0, self.run_backup())
         self.assertEqual(4, attempts)
         self.assertEqual([], list(self.destination.glob(".arctree-work-*")))
         self.assertEqual(["first"], list(self.contents().values()))
-        with patch("ArcTree.run_archiver") as launch:
+        with patch("arctree.backup.run_archiver") as launch:
             self.assertEqual(0, self.run_backup())
         launch.assert_not_called()
 
@@ -3462,7 +3462,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(0, self.run_backup())
         old = self.archive.read_bytes()
         self.file.write_text("changed", encoding="utf-8")
-        with patch("ArcTree.run_archiver", return_value=subprocess.CompletedProcess([], 2)):
+        with patch("arctree.backup.run_archiver", return_value=subprocess.CompletedProcess([], 2)):
             self.assertEqual(2, self.run_backup())
         self.assertEqual(old, self.archive.read_bytes())
         self.assertEqual(0, self.run_backup())
@@ -3477,7 +3477,7 @@ class IncrementalTests(unittest.TestCase):
             signal.raise_signal(signal.SIGINT)
 
         errors = StringIO()
-        with patch("ArcTree.run_archiver", interrupt), patch("ArcTree.main", side_effect=lambda argv: self.run_backup()), \
+        with patch("arctree.backup.run_archiver", interrupt), patch("arctree.backup.main", side_effect=lambda argv: self.run_backup()), \
                 redirect_stderr(errors):
             self.assertEqual(130, ArcTree.run_cli([]))
         self.assertEqual(previous, self.archive.read_bytes())
@@ -3501,7 +3501,7 @@ class IncrementalTests(unittest.TestCase):
             result = real_run(*args, **kwargs)
             self.file.write_text("after", encoding="utf-8")
             return result
-        with patch("ArcTree.run_archiver", side_effect=mutate):
+        with patch("arctree.backup.run_archiver", side_effect=mutate):
             self.assertEqual(109, self.run_backup())
         self.assertEqual(old, self.archive.read_bytes())
         self.assertEqual(0, self.run_backup())
@@ -3538,15 +3538,15 @@ class IncrementalTests(unittest.TestCase):
             if calls == 2:
                 return subprocess.CompletedProcess([], 2)
             return real_run(*args, **kwargs)
-        with patch("ArcTree.run_archiver", side_effect=fail_second):
+        with patch("arctree.backup.run_archiver", side_effect=fail_second):
             self.assertEqual(2, self.run_backup())
-        with patch("ArcTree.run_archiver", wraps=real_run) as launch:
+        with patch("arctree.backup.run_archiver", wraps=real_run) as launch:
             self.assertEqual(0, self.run_backup())
         self.assertEqual(1, launch.call_count)
         self.assertIn("Nested", launch.call_args.args[0][-1])
 
     def test_no_output_is_not_marked_successful(self):
-        with patch("ArcTree.run_archiver", return_value=subprocess.CompletedProcess([], 0)):
+        with patch("arctree.backup.run_archiver", return_value=subprocess.CompletedProcess([], 0)):
             self.assertEqual(106, self.run_backup())
         self.assertFalse(self.archive.exists())
         self.assertEqual(0, self.run_backup())
@@ -3565,7 +3565,7 @@ class IncrementalTests(unittest.TestCase):
             result = real_run(*args, **kwargs)
             nested_file.write_text("new content", encoding="utf-8")
             return result
-        with patch("ArcTree.run_archiver", side_effect=add_file):
+        with patch("arctree.backup.run_archiver", side_effect=add_file):
             self.assertEqual(109, self.run_backup())
         self.assertTrue(nested_archive.exists())
 
@@ -3578,7 +3578,7 @@ class IncrementalTests(unittest.TestCase):
     def test_cli_incremental_and_implicit_modes(self):
         self.assertEqual(0, self.run_backup())
         for option in ("--incremental", "--rebuild", "--verify-content", "--fft", "--group-size"):
-            with self.subTest(option=option), patch("ArcTree.resolve_executable", return_value=Path(sys.executable)), patch("ArcTree.run_incremental_backup", return_value=0) as backup:
+            with self.subTest(option=option), patch("arctree.backup.resolve_executable", return_value=Path(sys.executable)), patch("arctree.backup.run_incremental_backup", return_value=0) as backup:
                 option_arguments = [option, "100MB"] if option == "--group-size" else [option]
                 self.assertEqual(0, ArcTree.main(["backup", str(self.source), str(self.destination), *option_arguments]))
                 backup.assert_called_once()

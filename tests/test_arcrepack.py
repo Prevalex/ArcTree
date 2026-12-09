@@ -14,8 +14,8 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-import ArcRePack as repack
-import archive_common as archives
+from arctree import repack
+from arctree import archive_common as archives
 
 
 class SafeManifestTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class SafeManifestTests(unittest.TestCase):
         self.assertEqual("zip", reader.family)
 
     def test_standalone_import_does_not_load_the_backup_module(self):
-        result = subprocess.run([sys.executable, "-c", "import sys, ArcRePack; assert 'ArcTree' not in sys.modules"],
+        result = subprocess.run([sys.executable, "-c", "import sys, arctree.repack; assert 'arctree.backup' not in sys.modules"],
                                 cwd=Path(repack.__file__).parent, capture_output=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
 

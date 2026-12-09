@@ -1,3 +1,4 @@
 include AGENTS.md ArcTree.json
+include ArcTree.py ArcRePack.py RenameArchiveSlash.py archive_common.py 2usr.cmd
 recursive-include docs *.md
 recursive-include tests test_*.py

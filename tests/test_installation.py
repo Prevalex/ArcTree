@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 import venv
@@ -11,7 +12,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-import RenameArchiveSlash
+from arctree import rename_slash as RenameArchiveSlash
 
 
 class RenameEntryPointTests(unittest.TestCase):
@@ -53,19 +54,22 @@ class EditableInstallationTests(unittest.TestCase):
                 command = scripts / (name + ".exe" if os.name == "nt" else name)
                 return run(command, *arguments, expected=expected)
 
-            run(python, "-m", "pip", "install", "--disable-pip-version-check", "-e", repository)
-            probe = run(python, "-c", "import importlib.util, json, ArcTree, ArcRePack, archive_common; "
-                        "print(json.dumps({'tree': ArcTree.__file__, 'repack': ArcRePack.__file__, "
+            installation = run(python, "-m", "pip", "install", "--disable-pip-version-check", "-v", "-e", repository)
+            self.assertNotIn("Please be careful with folders in your working directory", installation.stdout + installation.stderr)
+            (root / "arctree").mkdir()
+            probe = run(python, "-c", "import importlib.util, json; from arctree import backup, repack, archive_common; "
+                        "print(json.dumps({'tree': backup.__file__, 'repack': repack.__file__, "
                         "'config': str(archive_common.DEFAULT_CONFIG_PATH), "
                         "'zstandard': importlib.util.find_spec('zstandard') is not None}))")
             installed = json.loads(probe.stdout)
-            self.assertEqual(repository / "ArcTree.py", Path(installed["tree"]).resolve())
-            self.assertEqual(repository / "ArcRePack.py", Path(installed["repack"]).resolve())
+            self.assertEqual(repository / "src" / "arctree" / "backup.py", Path(installed["tree"]).resolve())
+            self.assertEqual(repository / "src" / "arctree" / "repack.py", Path(installed["repack"]).resolve())
             self.assertEqual(repository / "ArcTree.json", Path(installed["config"]).resolve())
             self.assertFalse(installed["zstandard"])
             for name in ("arctree", "arcrepack", "arctree-rename-slash"):
                 with self.subTest(command=name):
                     self.assertIn("usage:", cli(name, "-h").stdout)
+            self.assertIn("usage:", run(python, "-m", "arctree", "-h").stdout)
             cli("arctree", "backup", "-h")
             cli("arcrepack", expected=2)
             cli("arctree", "backup", "--export-config", "exported.json")
@@ -90,6 +94,28 @@ class EditableInstallationTests(unittest.TestCase):
                 "data = zstandard.ZstdDecompressor().stream_reader(raw).read(); "
                 "archive = tarfile.open(fileobj=io.BytesIO(data)); "
                 "assert archive.extractfile('Source/data.bin').read() == b'installed tar.zst workflow\\x00'", archive)
+
+
+class SourceEntryPointTests(unittest.TestCase):
+    def test_source_launchers_work_without_installation_outside_the_checkout(self):
+        repository = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("ArcTree.py", "ArcRePack.py", "RenameArchiveSlash.py"):
+                with self.subTest(script=name):
+                    result = subprocess.run([sys.executable, "-S", str(repository / name), "-h"], cwd=directory,
+                                            capture_output=True, text=True, timeout=20)
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertIn("usage:", result.stdout)
+
+    def test_legacy_source_imports_share_the_canonical_implementation(self):
+        repository = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-S", "-c",
+                                 "import ArcTree, ArcRePack, archive_common, RenameArchiveSlash; "
+                                 "from arctree import backup, repack, archive_common as common, rename_slash; "
+                                 "assert (ArcTree, ArcRePack, archive_common, RenameArchiveSlash) == "
+                                 "(backup, repack, common, rename_slash)"], cwd=repository,
+                                capture_output=True, timeout=20)
+        self.assertEqual(0, result.returncode, result.stderr)
 
 
 if __name__ == "__main__":
