@@ -113,7 +113,6 @@
         "-ma5",
         "-md32m",
         "-htc",
-        "-os",
         "-ts",
         "-idq",
         "-v{volume_size_bytes}b"
@@ -127,7 +126,6 @@
         "-ma5",
         "-md32m",
         "-htc",
-        "-os",
         "-ts",
         "-idq",
         "-v{volume_size_bytes}b",

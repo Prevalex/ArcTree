@@ -107,11 +107,19 @@ def main(argv=None) -> int:
                     "rerun this script to complete conversion after resolving the cause\n")
 
 
-if __name__ == "__main__":
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
+def run_cli(argv=None) -> int:
+    """Preserve interruption handling for both the script and installed console entry point."""
+    signum = getattr(signal, "SIGBREAK", None)
+    previous = signal.signal(signum, signal.default_int_handler) if signum is not None else None
     try:
-        raise SystemExit(main())
+        return main(argv)
     except KeyboardInterrupt:
         print("\nInterrupted by user; rerun this script to complete conversion. [RC=130]", file=sys.stderr)
-        raise SystemExit(130)
+        return 130
+    finally:
+        if signum is not None:
+            signal.signal(signum, previous)
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli())

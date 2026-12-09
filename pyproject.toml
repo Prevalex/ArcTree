@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arctree"
+version = "0.1.0"
+description = "Directory-tree backups and ZIP/RAR/7z repacking with native archivers"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+dynamic = ["optional-dependencies"]
+
+[project.scripts]
+arctree = "ArcTree:run_cli"
+arcrepack = "ArcRePack:run_cli"
+arctree-rename-slash = "RenameArchiveSlash:run_cli"
+
+[project.urls]
+Repository = "https://github.com/Prevalex/ArcTree"
+
+[tool.setuptools]
+py-modules = ["ArcTree", "ArcRePack", "archive_common", "RenameArchiveSlash"]
+
+[tool.setuptools.dynamic.optional-dependencies]
+tar-zst = {file = ["requirements-tar-zst.txt"]}

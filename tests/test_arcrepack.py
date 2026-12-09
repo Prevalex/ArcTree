@@ -387,5 +387,49 @@ class NativeRepackTests(unittest.TestCase):
                 self.assertEqual({"empty": None, "empty/nested": None}, repack.validate_entries(entries))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Native Linux RAR and 7-Zip")
+class NativeLinuxRarTests(unittest.TestCase):
+    def test_shared_rar_profile_preserves_encrypted_contents_and_empty_directories(self):
+        try:
+            archives.resolve_executable("Rar")
+            seven = archives.resolve_executable("7z")
+        except archives.ArcTreeError as error:
+            if error.return_code != archives.ExitCode.ARCHIVER_NOT_FOUND:
+                raise
+            self.skipTest("Native Linux RAR and 7-Zip are not installed")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "Source"
+            source.mkdir()
+            (source / "папка").mkdir()
+            (source / "empty" / "nested").mkdir(parents=True)
+            payload = b"".join(hashlib.sha256(str(n).encode()).digest() for n in range(4096))
+            (source / "папка" / "данные.bin").write_bytes(payload)
+            incoming = root / "source.7z"
+            result = subprocess.run([str(seven), "a", "-t7z", str(incoming), "."], cwd=source,
+                                    input=b"", capture_output=True, timeout=30)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            original = incoming.read_bytes()
+            raw = json.loads(json.dumps(archives.DEFAULT_CONFIG))
+            raw["volume_size_bytes"] = 65536
+            config = root / "config.json"
+            config.write_text(json.dumps(raw), encoding="utf-8")
+            password = root / "password.txt"
+            password.write_text("public пароль 123", encoding="utf-8")
+            target = root / "result.rar"
+            with redirect_stdout(StringIO()):
+                paths = repack.repack(incoming, target, config=config, password_file=password)
+            self.assertGreater(len(paths), 1)
+            first = repack.first_volume(target, paths)
+            restored = root / "restored"
+            restored.mkdir()
+            result = subprocess.run([str(seven), "x", "-y", "-o" + str(restored), str(first)],
+                                    input=archives.read_password_file(password), capture_output=True, timeout=30)
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertEqual(payload, (restored / "папка" / "данные.bin").read_bytes())
+            self.assertEqual([], list((restored / "empty" / "nested").iterdir()))
+            self.assertEqual(original, incoming.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

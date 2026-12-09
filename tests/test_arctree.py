@@ -55,6 +55,11 @@ class ConfigTests(unittest.TestCase):
         )
 
 
+    def test_rar_profiles_do_not_request_ntfs_streams(self):
+        profile = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"]
+        for arguments in (profile.arguments, profile.recursive_arguments):
+            self.assertNotIn("-os", arguments)
+
     def test_missing_config_uses_built_in_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             archivers = ArcTree.load_archiver_configs(Path(directory) / "missing.json")
@@ -1649,6 +1654,20 @@ class GroupingTests(unittest.TestCase):
                         self.assertEqual(1, launch.call_count)
                     self.assertIn("Source/Small/added.txt", json.loads(archive.read_text()))
                     added.unlink()
+
+    def test_removing_the_legacy_rar_stream_switch_keeps_unchanged_archives(self):
+        self.write("Small/keep.txt")
+        profile = replace(ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"], extension="arc")
+        self.archiver = replace(profile, arguments=(*profile.arguments, "-os"),
+                                recursive_arguments=(*profile.recursive_arguments, "-os"))
+        self.assertEqual(0, self.backup())
+        archive = self.destination / "[Source][Small].arc"
+        previous = (archive.read_bytes(), archive.stat().st_mtime_ns)
+        self.archiver = profile
+        with patch.object(self, "fake_run", wraps=self.fake_run) as launch:
+            self.assertEqual(0, self.backup())
+            launch.assert_not_called()
+        self.assertEqual(previous, (archive.read_bytes(), archive.stat().st_mtime_ns))
 
     def test_known_legacy_defaults_migrate_but_7z_masks_require_new_paths(self):
         self.write("Small/keep.txt")

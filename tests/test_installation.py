@@ -1,0 +1,96 @@
+"""Run the opt-in pip test with ARCTREE_TEST_INSTALL=1; it downloads build tools and the tar-zst extra."""
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import unittest
+import venv
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import RenameArchiveSlash
+
+
+class RenameEntryPointTests(unittest.TestCase):
+    def test_console_entry_point_returns_the_workflow_exit_code(self):
+        with patch.object(RenameArchiveSlash, "main", return_value=17) as main:
+            self.assertEqual(17, RenameArchiveSlash.run_cli(["--dry-run", "destination"]))
+        main.assert_called_once_with(["--dry-run", "destination"])
+
+    def test_console_interrupt_returns_130_and_restores_the_signal_handler(self):
+        signum = getattr(signal, "SIGBREAK", None)
+        previous = signal.getsignal(signum) if signum is not None else None
+        errors = StringIO()
+        with patch.object(RenameArchiveSlash, "main", side_effect=KeyboardInterrupt), redirect_stderr(errors):
+            self.assertEqual(130, RenameArchiveSlash.run_cli([]))
+        self.assertIn("RC=130", errors.getvalue())
+        if signum is not None:
+            self.assertEqual(previous, signal.getsignal(signum))
+
+
+@unittest.skipUnless(os.environ.get("ARCTREE_TEST_INSTALL") == "1", "Set ARCTREE_TEST_INSTALL=1 for the isolated pip installation test")
+class EditableInstallationTests(unittest.TestCase):
+    def test_editable_commands_work_outside_the_checkout_and_tar_zst_is_optional(self):
+        repository = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="arctree-install-") as temporary:
+            root = Path(temporary)
+            environment = root / "venv"
+            venv.EnvBuilder(with_pip=True).create(environment)
+            scripts = environment / ("Scripts" if os.name == "nt" else "bin")
+            python = scripts / ("python.exe" if os.name == "nt" else "python")
+            child_env = {key: value for key, value in os.environ.items() if key.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+
+            def run(*command, expected=0):
+                result = subprocess.run([str(item) for item in command], cwd=root, env=child_env,
+                                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+                return result
+
+            def cli(name, *arguments, expected=0):
+                command = scripts / (name + ".exe" if os.name == "nt" else name)
+                return run(command, *arguments, expected=expected)
+
+            run(python, "-m", "pip", "install", "--disable-pip-version-check", "-e", repository)
+            probe = run(python, "-c", "import importlib.util, json, ArcTree, ArcRePack, archive_common; "
+                        "print(json.dumps({'tree': ArcTree.__file__, 'repack': ArcRePack.__file__, "
+                        "'config': str(archive_common.DEFAULT_CONFIG_PATH), "
+                        "'zstandard': importlib.util.find_spec('zstandard') is not None}))")
+            installed = json.loads(probe.stdout)
+            self.assertEqual(repository / "ArcTree.py", Path(installed["tree"]).resolve())
+            self.assertEqual(repository / "ArcRePack.py", Path(installed["repack"]).resolve())
+            self.assertEqual(repository / "ArcTree.json", Path(installed["config"]).resolve())
+            self.assertFalse(installed["zstandard"])
+            for name in ("arctree", "arcrepack", "arctree-rename-slash"):
+                with self.subTest(command=name):
+                    self.assertIn("usage:", cli(name, "-h").stdout)
+            cli("arctree", "backup", "-h")
+            cli("arcrepack", expected=2)
+            cli("arctree", "backup", "--export-config", "exported.json")
+            self.assertEqual({"zip", "rar", "7z", "tar.zst"},
+                             set(json.loads((root / "exported.json").read_text(encoding="utf-8"))["archivers"]))
+            source, destination = root / "Source", root / "Backup"
+            source.mkdir()
+            destination.mkdir()
+            payload = b"installed tar.zst workflow\x00"
+            (source / "data.bin").write_bytes(payload)
+            missing = cli("arctree", "backup", source, destination, "--archiver", "tar.zst", expected=104)
+            self.assertIn(".[tar-zst]", missing.stderr)
+            self.assertEqual([], list(destination.iterdir()))
+
+            run(python, "-m", "pip", "install", "--disable-pip-version-check", "-e", str(repository) + "[tar-zst]")
+            run(python, "-m", "pip", "check")
+            cli("arctree", "backup", source, destination, "--archiver", "tar.zst")
+            archive = destination / "Source.tar.zst"
+            self.assertTrue(archive.is_file())
+            run(python, "-c", "import io, sys, tarfile, zstandard; "
+                "raw = open(sys.argv[1], 'rb'); "
+                "data = zstandard.ZstdDecompressor().stream_reader(raw).read(); "
+                "archive = tarfile.open(fileobj=io.BytesIO(data)); "
+                "assert archive.extractfile('Source/data.bin').read() == b'installed tar.zst workflow\\x00'", archive)
+
+
+if __name__ == "__main__":
+    unittest.main()

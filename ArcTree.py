@@ -886,8 +886,8 @@ def load_zstandard():
         import zstandard
     except ImportError as error:
         raise ArcTreeError(
-            'TAR+Zstandard requires the zstandard package. Install it with: '
-            f'"{sys.executable}" -m pip install -r "{Path(__file__).with_name("requirements-tar-zst.txt")}"',
+            'TAR+Zstandard requires the zstandard package. From the ArcTree checkout, install the extra with: '
+            f'"{sys.executable}" -m pip install -e ".[tar-zst]"',
             ExitCode.ARCHIVER_NOT_FOUND,
         ) from error
     return zstandard
@@ -1415,6 +1415,7 @@ def compatible_archive_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     family = PureWindowsPath(settings["executable"]).stem.casefold()
     patterns = {
         "pkzipc": r"-(?:level=[0-9]|max|deflate(?:64)?|silent=.+)",
+        # Historical stream switches remain ignorable so removing them does not rebuild archives.
         "rar": (r"-(?:m[0-5]|md\d+[kmg]?|mt\d+|ma5|ht[bc]|os|ts[mcap]?[+\-1]?"
                 r"|id[cdnpq]+|r-|scfl)"),
         "7z": (r"-(?:mx=?[0-9]|m0=(?:lzma2?|copy|ppmd|bzip2)|md=?\d+[bkmg]?"

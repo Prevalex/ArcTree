@@ -30,7 +30,7 @@ class RecoveryRequired(archives.ArcTreeError):
 
 @contextmanager
 def private_workspace(parent: Path):
-    """Keep plaintext private; retain work only when it contains volumes needed for failed rollback."""
+    """Request private permissions subject to filesystem ACLs; retain work when rollback fails."""
     if os.name == "nt" and sys.version_info < (3, 12, 10):
         fail("Private temporary directories on Windows require Python 3.12.10 or newer")
     root = Path(tempfile.mkdtemp(prefix=".arcrepack-", dir=parent))
@@ -399,7 +399,7 @@ def publish(staged: Path, target: Path, rollback: Path, *, overwrite: bool) -> l
 def repack(source: Path, target: Path, *, config: Path = archives.DEFAULT_CONFIG_PATH,
            input_password_file: Path | None = None, password_file: Path | None = None,
            no_encryption: bool = False, overwrite: bool = False, fips: bool = False) -> list[Path]:
-    """Snapshot input volumes privately, verify bytes and tree, then publish without backup state."""
+    """Stage input volumes, verify bytes and tree, then publish without backup state."""
     if no_encryption and (password_file or fips):
         fail("--no-encryption cannot be combined with --password-file or --fips")
     source = nominal_archive(source.absolute())
