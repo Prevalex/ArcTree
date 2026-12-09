@@ -1182,6 +1182,291 @@ class StoreOnlyTests(unittest.TestCase):
         self.assertIn("Warning:", stderr)
 
 
+class EncryptionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "Source"
+        self.destination = self.root / "Backup"
+        self.source.mkdir()
+        self.destination.mkdir()
+        self.data = self.source / "data.txt"
+        self.data.write_text("first", encoding="utf-8")
+        self.password = " Public test passphrase! "
+        self.password_file = self.root / "password.txt"
+        self.password_file.write_text(self.password + "\n", encoding="utf-8-sig")
+        self.commands = []
+        self.check_return_code = 0
+        self.create_return_code = 0
+        self.archive = self.destination / "Source.rar"
+
+    def fake_run(self, command, *, cwd, password_input=None, quiet=False):
+        self.assertNotIn(self.password, " ".join(command))
+        self.commands.append((list(command), password_input, quiet))
+        if quiet:
+            self.assertTrue(Path(command[-1]).is_file())
+            return subprocess.CompletedProcess(command, self.check_return_code)
+        if self.create_return_code == 0:
+            Path(command[-2]).write_bytes(self.data.read_bytes())
+        return subprocess.CompletedProcess(command, self.create_return_code)
+
+    def backup(self, *options, encrypted=True, archiver="rar"):
+        arguments = ["backup", str(self.source), str(self.destination), "--archiver", archiver, *options]
+        if encrypted:
+            arguments += ["--password-file", str(self.password_file)]
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output), \
+                patch("ArcTree.resolve_archiver", return_value=Path(sys.executable)), \
+                patch("ArcTree.run_archiver", side_effect=self.fake_run):
+            result = ArcTree.main(arguments)
+        return result, output.getvalue()
+
+    def test_password_is_only_sent_through_stdin_and_state_keeps_the_existing_schema(self):
+        result, output = self.backup()
+        self.assertEqual(0, result)
+        self.assertEqual(2, len(self.commands))
+        self.assertIn("-hp", self.commands[0][0])
+        self.assertTrue(self.commands[1][2])
+        self.assertTrue(all(data == (self.password + "\n").encode() for _, data, _ in self.commands))
+        state = ArcTree.load_backup_state(self.destination / ArcTree.STATE_FILENAME)
+        self.assertEqual(2, state["version"])
+        entry = next(iter(next(iter(state["sources"].values())).values()))
+        self.assertEqual({"archive", "files", "settings", "artifacts", "work_directories"}, set(entry))
+        self.assertTrue(entry["settings"].startswith(ArcTree.ENCRYPTED_SETTINGS_PREFIX))
+        self.assertEqual("Source.rar", entry["archive"])
+        self.assertNotIn(self.password, repr(ArcTree.configure_encryption(
+            ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"], self.password_file)[1]))
+        self.assertNotIn(self.password, output)
+        for path in self.destination.iterdir():
+            if path.suffix in (".Log", ".json", ".bak"):
+                self.assertNotIn(self.password, path.read_text(encoding="utf-8"))
+
+    def test_repeat_checks_headers_and_skips_but_wrong_password_requires_explicit_rebuild(self):
+        self.backup()
+        self.commands.clear()
+        previous = directory_snapshot(self.destination)
+        self.assertEqual(0, self.backup()[0])
+        self.assertEqual(1, len(self.commands))
+        self.assertEqual("lb", self.commands[0][0][1])
+        self.commands.clear()
+        self.check_return_code = 11
+        with self.assertRaises(SystemExit) as raised:
+            self.backup()
+        self.assertEqual(108, raised.exception.code)
+        self.assertEqual(previous[self.archive.name], directory_snapshot(self.destination)[self.archive.name])
+        self.check_return_code = 0
+        self.password_file.write_text("Replacement public password", encoding="utf-8")
+        self.commands.clear()
+        self.assertEqual(0, self.backup("--rebuild")[0])
+        self.assertEqual(2, len(self.commands))
+        self.assertTrue(all(data == b"Replacement public password\n" for _, data, _ in self.commands))
+
+    def test_missing_password_never_removes_protection_even_for_empty_sources(self):
+        self.backup()
+        self.data.unlink()
+        previous = directory_snapshot(self.destination)
+        for options in (("--incremental",), ("--rebuild",), ("--incremental", "--dry-run")):
+            with self.subTest(options=options), self.assertRaises(SystemExit) as raised:
+                self.backup(*options, encrypted=False)
+            self.assertEqual(101, raised.exception.code)
+            self.assertEqual(previous, directory_snapshot(self.destination))
+
+    def test_all_sources_are_checked_before_an_unencrypted_source_can_be_written(self):
+        self.backup()
+        other = self.root / "Other"
+        other.mkdir()
+        (other / "data.txt").write_text("new unencrypted source")
+        sources = self.root / "sources.lst"
+        sources.write_text(str(other) + "\n" + str(self.source), encoding="utf-8")
+        previous = directory_snapshot(self.destination)
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                patch("ArcTree.resolve_archiver") as resolve, self.assertRaises(SystemExit) as raised:
+            ArcTree.main(["backup", "@" + str(sources), str(self.destination), "--incremental"])
+        self.assertEqual(101, raised.exception.code)
+        resolve.assert_not_called()
+        self.assertEqual(previous, directory_snapshot(self.destination))
+
+    def test_enabling_and_explicitly_disabling_encryption_rebuild_the_whole_archive(self):
+        self.assertEqual(0, self.backup("--incremental", encrypted=False)[0])
+        self.commands.clear()
+        self.assertEqual(0, self.backup()[0])
+        self.assertEqual(2, len(self.commands))
+        self.commands.clear()
+        self.assertEqual(0, self.backup("--no-encryption", "--rebuild", encrypted=False)[0])
+        self.assertEqual(1, len(self.commands))
+        self.assertIsNone(self.commands[0][1])
+        self.assertNotIn("-hp", self.commands[0][0])
+        state = ArcTree.load_backup_state(self.destination / ArcTree.STATE_FILENAME)
+        entry = next(iter(next(iter(state["sources"].values())).values()))
+        self.assertFalse(entry["settings"].startswith(ArcTree.ENCRYPTED_SETTINGS_PREFIX))
+
+    def test_changed_encrypted_archives_are_built_fresh_instead_of_updating_a_copy(self):
+        self.backup()
+        self.data.write_text("a longer changed file", encoding="utf-8")
+        original_run = self.fake_run
+
+        def require_fresh_archive(command, **options):
+            if not options.get("quiet"):
+                self.assertFalse(Path(command[-2]).exists())
+            return original_run(command, **options)
+
+        with patch.object(self, "fake_run", side_effect=require_fresh_archive):
+            self.assertEqual(0, self.backup()[0])
+
+    def test_failed_archive_check_preserves_previous_archive_and_persists_encryption_intent(self):
+        self.backup("--incremental", encrypted=False)
+        previous = self.archive.read_bytes()
+        self.data.write_text("changed data", encoding="utf-8")
+        self.check_return_code = 2
+        result, _ = self.backup()
+        self.assertEqual(108, result)
+        self.assertEqual(previous, self.archive.read_bytes())
+        with self.assertRaises(SystemExit) as raised:
+            self.backup("--incremental", encrypted=False)
+        self.assertEqual(101, raised.exception.code)
+        self.check_return_code = 0
+        self.assertEqual(0, self.backup()[0])
+        self.assertEqual(self.data.read_bytes(), self.archive.read_bytes())
+
+    def test_preview_checks_policy_without_processes_or_any_writes(self):
+        before = directory_snapshot(self.destination)
+        result, output = self.backup("--dry-run")
+        self.assertEqual(0, result)
+        self.assertIn("CREATE", output)
+        self.assertEqual([], self.commands)
+        self.assertEqual(before, directory_snapshot(self.destination))
+        self.backup()
+        before = directory_snapshot(self.destination)
+        self.commands.clear()
+        self.assertEqual(0, self.backup("--dry-run")[0])
+        self.assertEqual([], self.commands)
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_unsupported_backend_fips_and_invalid_passwords_fail_before_writes(self):
+        before = directory_snapshot(self.destination)
+        for archiver, options in (("tar.zst", ()), ("rar", ("--fips",))):
+            with self.subTest(archiver=archiver), self.assertRaises(SystemExit) as raised:
+                self.backup(*options, archiver=archiver)
+            self.assertEqual(101, raised.exception.code)
+        for value in (b"short", b"one password\nsecond password\n", b"a" * 128, b"abc\0defghi", b"\xff" * 9,
+                      ("\U0001f600" * 64).encode("utf-8")):
+            self.password_file.write_bytes(value)
+            with self.subTest(value=value), self.assertRaises(SystemExit) as raised:
+                self.backup()
+            self.assertEqual(101, raised.exception.code)
+        self.assertEqual([], self.commands)
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_decryption_fips_and_export_require_explicit_compatible_options(self):
+        before = directory_snapshot(self.destination)
+        for options, encrypted in ((("--no-encryption",), False), (("--fips",), False),
+                                   (("--export-config", str(self.root / "export.json")), True)):
+            with self.subTest(options=options), self.assertRaises(SystemExit) as raised:
+                self.backup(*options, encrypted=encrypted)
+            self.assertEqual(101, raised.exception.code)
+        self.assertEqual([], self.commands)
+        self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_managed_options_apply_to_exact_lists_and_never_include_the_secret(self):
+        configs = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)
+        for name, required in (("rar", {"-hp"}), ("7z", {"-p", "-mhe=on"}),
+                               ("zip", {"-passphrase", "-cryptalgorithm=AES,256", "-cd=encrypt", "-FIPSMode=enabled"})):
+            with self.subTest(name=name):
+                config, encryption = ArcTree.configure_encryption(configs[name], self.password_file, fips=name == "zip")
+                self.assertTrue(required.issubset(config.arguments))
+                self.assertTrue(required.issubset(config.recursive_arguments))
+                if name == "7z":
+                    self.assertEqual(1, config.arguments.count("-t7z"))
+                    self.assertEqual(1, config.arguments.count("-sccUTF-8"))
+                    self.assertEqual(1, config.recursive_arguments.count("-sccUTF-8"))
+                self.assertEqual((self.password + "\n").encode(), encryption.password_input)
+                with self.assertRaises(ArcTree.ArcTreeError) as raised:
+                    ArcTree.configure_encryption(replace(configs[name], arguments=("-p" + self.password,)
+                        if name != "zip" else ("-passphrase=" + self.password,)), self.password_file)
+                self.assertNotIn(self.password, str(raised.exception))
+
+    def test_custom_profiles_cannot_downgrade_the_encrypted_format(self):
+        configs = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)
+        for name, old, required in (("rar", "-ma4", "-ma5"), ("7z", "-tzip", "-t7z")):
+            with self.subTest(name=name):
+                config, _ = ArcTree.configure_encryption(
+                    replace(configs[name], arguments=(old,), recursive_arguments=(old,)), self.password_file)
+                self.assertIn(required, config.arguments)
+                self.assertIn(required, config.recursive_arguments)
+                self.assertNotIn(old, config.arguments)
+                with self.assertRaises(ArcTree.ArcTreeError):
+                    ArcTree.configure_encryption(replace(configs[name], extension="other"), self.password_file)
+
+    def test_password_file_cannot_be_archived_or_kept_beside_the_archives(self):
+        config = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)["rar"]
+        for parent in (self.source, self.destination):
+            path = parent / "password.txt"
+            path.write_text(self.password)
+            with self.subTest(parent=parent), self.assertRaises(ArcTree.ArcTreeError):
+                ArcTree.configure_encryption(config, path, sources=[self.source], destination=self.destination)
+
+    def test_secret_pipe_closes_and_the_child_returns_only_its_public_command(self):
+        script = "import sys; assert sys.stdin.buffer.read() == b'public test password\\n'"
+        command = [sys.executable, "-c", script]
+        result = ArcTree.run_archiver(command, cwd=self.root, password_input=b"public test password\n", quiet=True)
+        self.assertEqual(0, result.returncode)
+        self.assertEqual(command, result.args)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows archiver commands")
+    def test_real_archivers_restore_split_encrypted_archives_and_reject_wrong_passwords(self):
+        import shutil
+
+        configs = ArcTree.load_archiver_configs(ArcTree.DEFAULT_CONFIG_PATH)
+        raw = json.loads(json.dumps(ArcTree.DEFAULT_CONFIG))
+        raw["volume_size_bytes"] = 65536
+        config_path = self.root / "small-volumes.json"
+        config_path.write_text(json.dumps(raw), encoding="utf-8")
+        payload = b"".join(hashlib.sha256(str(index).encode()).digest() for index in range(8192))
+        self.data.write_bytes(payload)
+        actual_run = ArcTree.run_archiver
+
+        def quiet_run(command, **options):
+            return actual_run(command, **{**options, "quiet": True})
+
+        tested = 0
+        for name in ("rar", "7z", "zip"):
+            executable = shutil.which(configs[name].executable)
+            if executable is None:
+                continue
+            tested += 1
+            with self.subTest(archiver=name):
+                destination = self.root / name
+                destination.mkdir()
+                arguments = ["backup", str(self.source), str(destination), "--archiver", name,
+                             "--config", str(config_path), "--password-file", str(self.password_file)]
+                with redirect_stdout(StringIO()), patch("ArcTree.run_archiver", side_effect=quiet_run):
+                    self.assertEqual(0, ArcTree.main(arguments))
+                    self.assertEqual(0, ArcTree.main(arguments))
+                archive = destination / ("Source." + configs[name].extension)
+                artifacts = ArcTree.find_archive_artifacts(archive)
+                self.assertGreater(len(artifacts), 1)
+                checked_state = ArcTree.load_backup_state(destination / ArcTree.STATE_FILENAME)
+                self.password_file.write_text("An incorrect public password", encoding="utf-8")
+                with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                        patch("ArcTree.run_archiver", side_effect=quiet_run), self.assertRaises(SystemExit) as raised:
+                    ArcTree.main(arguments)
+                self.assertEqual(108, raised.exception.code)
+                self.assertEqual(checked_state, ArcTree.load_backup_state(destination / ArcTree.STATE_FILENAME))
+                self.password_file.write_text(self.password + "\n", encoding="utf-8")
+                restored = self.root / (name + "-restored")
+                restored.mkdir()
+                first = archive if archive.exists() else artifacts[0]
+                options = ["-extract", "-passphrase", "-directories"] if name == "zip" else \
+                    ["x", "-p"] if name == "rar" else ["x", "-sccUTF-8"]
+                result = subprocess.run([executable, *options, str(first)], cwd=restored,
+                                        input=(self.password + "\n").encode(), capture_output=True, timeout=30)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual(payload, (restored / "Source" / "data.txt").read_bytes())
+        if not tested:
+            self.skipTest("No supported archiver installed")
+
+
 class CommandLineTests(unittest.TestCase):
     def test_windows_length_counts_quoting_escapes_and_surrogate_pairs(self):
         self.assertEqual(19, ArcTree.windows_command_length(["tool", "a b", 'a"b', "\U0001f600"]))

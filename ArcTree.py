@@ -27,354 +27,62 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
-from enum import IntEnum
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
+import archive_common
+from archive_common import (
+    DEFAULT_CONFIG, DEFAULT_CONFIG_PATH, WINDOWS_COMMAND_LINE_LIMIT,
+    ArchiveEncryption, ArchiverConfig, ArcTreeError, ExitCode,
+    configure_encryption, encryption_family, load_archiver_configs,
+    windows_command_length,
+)
+
 FULLWIDTH_SOLIDUS = "\N{FULLWIDTH SOLIDUS}"
 DEFAULT_ARCHIVER = "rar"
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("ArcTree.json")
 STATE_FILENAME = ".arctree-state.json"
 STATE_BACKUP_FILENAME = STATE_FILENAME + ".bak"
 LOCK_FILENAME = ".arctree-state.lock"
 WORK_PREFIX = ".arctree-work-"
 QUARANTINE_PREFIX = ".arctree-quarantine-"
 FILE_LIST_PREFIX = ".arctree-list-"
-WINDOWS_COMMAND_LINE_LIMIT = 32767
-# Built-in defaults; external JSON files replace this configuration in full.
-DEFAULT_CONFIG: dict[str, Any] = {'volume_size_bytes': 4294963200,
- 'archivers': {'zip': {'executable': 'PkZipC',
-                       'extension': 'zip',
-                       'arguments': ['-add=update',
-                                     '-span={volume_size_bytes}',
-                                     '-level=5',
-                                     '-deflate64',
-                                     '-silent=normal',
-                                     '-UTF8',
-                                     '-path=current'],
-                       'file_mask': '*.*',
-                       'nothing_to_do_code': 8,
-                       'store_only': None,
-                       # Exact lists already include descendants; -recurse would
-                       # also pick matching names from excluded directories.
-                       'recursive_arguments': ['-add=update',
-                                               '-span={volume_size_bytes}',
-                                               '-level=5', '-deflate64',
-                                               '-silent=normal', '-UTF8',
-                                               '-path=current'],
-                       'exit_codes': {'1': 'PkZipC finished with Warnings.',
-                                      '2': 'Ambiguous option or command specified.',
-                                      '3': 'Ambiguous sub-option specified.',
-                                      '4': 'Unknown or illegal option.',
-                                      '5': 'Unknown or illegal sub-option.',
-                                      '6': 'No .ZIP file specified.',
-                                      '7': "Can't create file",
-                                      '8': 'Nothing to do!',
-                                      '9': 'No file(s) were processed.',
-                                      '10': 'No files specified for deletion.',
-                                      '11': 'Disk full.',
-                                      '12': "Can't find file.",
-                                      '13': "Can't open .ZIP file.",
-                                      '14': "Can't create archive.",
-                                      '15': 'Renaming temporary .ZIP file.',
-                                      '16': "Can't open for write access.",
-                                      '17': 'Error encrypting file data.',
-                                      '18': "Can't open list file.",
-                                      '19': 'Aborted file extract.',
-                                      '20': 'Aborted file compression.',
-                                      '21': "Can't modify a spanned or split .ZIP file",
-                                      '22': 'Cannot format removable media.',
-                                      '23': 'Suboption is too long',
-                                      '26': 'Device not ready.',
-                                      '27': '2.04g compatibility cannot be used with '
-                                            'the option',
-                                      '28': 'Share violation, file is in use by '
-                                            'another process',
-                                      '29': 'Missing sub-option',
-                                      '34': 'Invalid archive format',
-                                      '58': 'Invalid archive - method not supported.',
-                                      '65': 'Could not encode archive file.',
-                                      '71': "Can't open PKCS#7 file.",
-                                      '72': 'Smartcrypt wanted user input, but '
-                                            'silent=input or silent=all was specified',
-                                      '73': 'Warning configured as an error',
-                                      '75': 'Incorrect passphrase or certificate not '
-                                            'found, unable to open archive: <archive '
-                                            'name>',
-                                      '76': 'Cannot open alternate config file.',
-                                      '77': 'Archive can only support one file inside!',
-                                      '78': 'Unable to FTP archive file.',
-                                      '79': 'Unable to E-mail archive file.',
-                                      '80': 'Unable to run anti-virus',
-                                      '81': 'Possible virus detected',
-                                      '82': 'Too many recipients, recipient count '
-                                            'limited to 3275 certificates',
-                                      '83': 'Specified SFX cannot extract archive '
-                                            'created with the option.',
-                                      '84': 'Fatal policy error, contact your system '
-                                            'administrator',
-                                      '85': 'Unable to encrypt, no certificates passed '
-                                            '-strict check',
-                                      '86': 'Archive is not signed by a specified '
-                                            'verification certificate',
-                                      '87': 'Certificate not found.',
-                                      '88': 'Multiple certificates found.',
-                                      '89': 'Policy requires the ZIP archive to be '
-                                            'encrypted',
-                                      '90': 'Policy requires the ZIP archive and/or '
-                                            'files to be signed',
-                                      '91': 'Policy prohibits creation of non-ZIP '
-                                            'archives',
-                                      '92': 'Timeout error on file.',
-                                      '93': 'Timestamp failed',
-                                      '94': "Can't modify a timestamped .ZIP.",
-                                      '98': 'Encryption verification failed',
-                                      '99': 'AE-x encryption cannot be used with the '
-                                            'option -[name]',
-                                      '100': 'Insufficient memory',
-                                      '150': 'Error reading .ZIP file.',
-                                      '155': 'Too many files in archive',
-                                      '156': 'File is now too big for valid zip data.',
-                                      '157': 'This archive requires a product '
-                                             'compliant with ZIP APPNOTE version XX.X',
-                                      '158': 'Errors encountered reading archive',
-                                      '171': 'Unable to encrypt for the Smartkey',
-                                      '172': 'Unable to update Smartkey encrypted '
-                                             'archive.',
-                                      '173': 'Unable to create Smartkey',
-                                      '174': 'Unable to modify Smartkey',
-                                      '175': 'Unable to delete Smartkey',
-                                      '176': 'Policy conflict',
-                                      '200': 'FIPS 140 mode is enabled, but archive is '
-                                             'not encrypted with a FIPS-approved '
-                                             'algorithm',
-                                      '201': 'FIPS 140 mode is enabled, but encryption '
-                                             'requested is not a FIPS-approved '
-                                             'algorithm',
-                                      '202': 'FIPS 140 mode is enabled, but signature '
-                                             'hash requested is not a FIPS-approved '
-                                             'algorithm',
-                                      '203': 'FIPS 140 mode failed to initialize',
-                                      '204': 'The specified certificate does not meet '
-                                             'the minimum requirements for signing '
-                                             'when FIPS mode is enabled',
-                                      '205': 'The specified certificate does not meet '
-                                             'the minimum requirements for encrypting '
-                                             'when FIPS mode is enabled.',
-                                      '249': 'Unable to start agent: [text]',
-                                      '254': 'Your evaluation period for Smartcrypt '
-                                             'has expired. Please register to continue '
-                                             'using this product.',
-                                      '255': 'User pressed ctrl-c or control-break.'}},
-               'rar': {'executable': 'Rar',
-                       'extension': 'rar',
-                       'arguments': ['u', '-m3', '-ma5', '-md32m', '-htc',
-                                     '-os', '-ts', '-idq', '-v{volume_size_bytes}b'],
-                       'file_mask': '*.*',
-                       'nothing_to_do_code': 10,
-                       'store_only': '-ms',
-                       'recursive_arguments': ['u', '-m3', '-ma5', '-md32m', '-htc',
-                                               '-os', '-ts', '-idq', '-v{volume_size_bytes}b',
-                                               '-r-', '-scfl'],
-                       'exit_codes': {'1': 'Non fatal error(s) occurred.',
-                                      '2': 'A fatal error occurred.',
-                                      '3': 'Invalid checksum. Data is damaged.',
-                                      '4': "Attempt to modify an archive locked by 'k' "
-                                           'command.',
-                                      '5': 'Write error.',
-                                      '6': 'File open error.',
-                                      '7': 'Wrong command line option.',
-                                      '8': 'Not enough memory.',
-                                      '9': 'File create error',
-                                      '10': 'No files matching the specified mask and '
-                                            'options were found.',
-                                      '11': 'Wrong password.',
-                                      '12': 'Read error.',
-                                      '255': 'User stopped the process.'}},
-               '7z': {'executable': '7z',
-                      'extension': '7z',
-                      'arguments': ['u',
-                                    '-v{volume_size_bytes}b',
-                                    '-t7z',
-                                    '-r-',
-                                    '-m0=LZMA2', '-mmt=on', '-mx5', '-md=32m',
-                                    '-mfb=32', '-ms=8g', '-mqs=on',
-                                    '-snl', '-mtc=on', '-mta=on',
-                                    '-sccUTF-8', '-bb0', '-bsp2',
-                                    '-x!*\\',
-                                    '-scsUTF-8'],
-                      'file_mask': '*',
-                      'nothing_to_do_code': None,
-                      'store_only': None,
-                      'recursive_arguments': ['u', '-v{volume_size_bytes}b', '-t7z',
-                                              '-r-', '-m0=LZMA2', '-mmt=on', '-mx5',
-                                              '-md=32m', '-mfb=32', '-ms=8g', '-mqs=on',
-                                              '-snl', '-mtc=on', '-mta=on',
-                                              '-sccUTF-8', '-bb0', '-bsp2',
-                                              '-scsUTF-8', '-spf'],
-                      'exit_codes': {'1': 'Warning (Non fatal error(s)). For example, '
-                                          'one or more files were locked by some other '
-                                          'application, so they were not compressed.',
-                                     '2': 'Fatal error',
-                                     '7': 'Command line error',
-                                     '8': 'Not enough memory for operation',
-                                     '255': 'User stopped the process'}},
-               'tar.zst': {'backend': 'tar.zst', 'extension': 'tar.zst',
-                           'file_mask': '*', 'compression_level': 12, 'threads': -1}}}
+ENCRYPTED_SETTINGS_PREFIX = "encrypted-v1:"
 
 IGNORED_FILE_NAMES = frozenset({"desktop.ini", "thumbs.db"})
 IGNORED_DIRECTORY_NAMES = frozenset({".tmp.drivedownload", ".tmp.driveupload"})
 
 
-class ExitCode(IntEnum):
-    """ArcTree-specific process return codes."""
-
-    STATUS_PROBLEMS = 1
-    INVALID_ARGUMENTS = 101
-    PATH_NOT_FOUND = 102
-    PATH_NOT_DIRECTORY = 103
-    ARCHIVER_NOT_FOUND = 104
-    ARCHIVER_NOT_RUN = 105
-    ARCHIVE_NOT_CREATED = 106
-    ARCHIVER_LAUNCH_FAILED = 107
-    BACKUP_STATE_ERROR = 108
-    SOURCE_CHANGED = 109
-    INTERRUPTED = 130
+def resolve_executable(executable: str) -> Path:
+    return archive_common.resolve_executable(executable, platform=os.name)
 
 
-class ArcTreeError(Exception):
-    """An expected command-line error with a stable process return code."""
-
-    def __init__(self, message: str, return_code: ExitCode) -> None:
-        super().__init__(message)
-        self.return_code = return_code
+def validate_command_length(command: Sequence[str]) -> None:
+    archive_common.validate_command_length(command, platform=os.name)
 
 
-@dataclass(frozen=True, slots=True)
-class ArchiverConfig:
-    """Validated configuration for an external command or the internal TAR+Zstandard writer."""
+def run_archiver(command: Sequence[str], *, cwd: Path, password_input: bytes | None = None,
+                 quiet: bool = False) -> subprocess.CompletedProcess:
+    return archive_common.run_archiver(command, cwd=cwd, password_input=password_input,
+                                      quiet=quiet, validator=validate_command_length)
 
-    name: str
-    executable: str
-    extension: str
-    arguments: tuple[str, ...]
-    file_mask: str
-    nothing_to_do_code: int | None
-    exit_codes: Mapping[int, str]
-    store_only: str | None = None
-    recursive_arguments: tuple[str, ...] | None = None
-    backend: str = "command"
-    compression_level: int = 12
-    threads: int = -1
 
-    @classmethod
-    def from_mapping(
-        cls,
-        name: str,
-        value: Mapping[str, Any],
-        *,
-        volume_size_bytes: int,
-    ) -> ArchiverConfig:
-        backend = value.get("backend", "command")
-        if backend not in ("command", "tar.zst"):
-            raise ValueError(f'archiver "{name}": backend must be "command" or "tar.zst"')
-        if backend == "tar.zst":
-            value = {"executable": "TAR+Zstandard", "arguments": [], "recursive_arguments": [],
-                     "file_mask": "*", "exit_codes": {}, **value}
-            if value["arguments"] != [] or value["recursive_arguments"] != [] or value.get("store_only") is not None:
-                raise ValueError(f'archiver "{name}": tar.zst does not accept command arguments or store_only')
-        level, threads = value.get("compression_level", 12), value.get("threads", -1)
-        if type(level) is not int or not 1 <= level <= 22:
-            raise ValueError(f'archiver "{name}": compression_level must be an integer from 1 to 22')
-        if type(threads) is not int or threads < -1:
-            raise ValueError(f'archiver "{name}": threads must be an integer >= -1')
-        required = {"executable", "extension", "arguments", "file_mask", "exit_codes"}
-        missing = required.difference(value)
-        if missing:
-            missing_names = ", ".join(sorted(missing))
-            raise ValueError(f'archiver "{name}" is missing: {missing_names}')
+def check_encrypted_archive(executable: Path, encryption: ArchiveEncryption, archive: Path, *,
+                            headers_only: bool = False) -> None:
+    archive_common.check_encrypted_archive(executable, encryption, archive,
+                                          headers_only=headers_only, runner=run_archiver)
 
-        arguments_value = value["arguments"]
-        exit_codes_value = value["exit_codes"]
-        if not isinstance(arguments_value, list) or not all(
-            isinstance(argument, str) for argument in arguments_value
-        ):
-            raise ValueError(
-                f'archiver "{name}": "arguments" must be a list of strings'
-            )
-        if not isinstance(exit_codes_value, dict):
-            raise TypeError(f'archiver "{name}": "exit_codes" must be an object')
 
-        recursive_value = value.get("recursive_arguments")
-        if recursive_value is not None and (
-            not isinstance(recursive_value, list) or (not recursive_value and backend == "command")
-            or not all(isinstance(argument, str) for argument in recursive_value)
-        ):
-            raise ValueError(
-                f'archiver "{name}": "recursive_arguments" must be a non-empty list of strings or null'
-            )
-
-        try:
-            arguments = tuple(
-                argument.format(volume_size_bytes=volume_size_bytes)
-                for argument in arguments_value
-            )
-            recursive_arguments = tuple(
-                argument.format(volume_size_bytes=volume_size_bytes)
-                for argument in recursive_value
-            ) if recursive_value is not None else None
-            exit_codes = {
-                int(return_code): str(message)
-                for return_code, message in exit_codes_value.items()
-            }
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f'archiver "{name}": {error}') from error
-
-        nothing_to_do_code = value.get("nothing_to_do_code")
-        if nothing_to_do_code is not None and not isinstance(nothing_to_do_code, int):
-            raise ValueError(
-                f'archiver "{name}": "nothing_to_do_code" must be an integer or null'
-            )
-
-        store_only = value.get("store_only")
-        if store_only is not None and (
-            not isinstance(store_only, str) or not store_only.strip()
-        ):
-            raise ValueError(
-                f'archiver "{name}": "store_only" must be a non-empty string or null'
-            )
-
-        executable = value["executable"]
-        extension = value["extension"]
-        file_mask = value["file_mask"]
-        if not all(
-            isinstance(item, str) and item
-            for item in (executable, extension, file_mask)
-        ):
-            raise ValueError(
-                f'archiver "{name}": executable, extension and file_mask must be non-empty strings'
-            )
-
-        return cls(
-            name=name,
-            executable=executable,
-            extension=extension.removeprefix("."),
-            arguments=arguments,
-            file_mask=file_mask,
-            nothing_to_do_code=nothing_to_do_code,
-            exit_codes=exit_codes,
-            store_only=store_only,
-            recursive_arguments=recursive_arguments,
-            backend=backend,
-            compression_level=level,
-            threads=threads,
-        )
-
-    def error_message(self, return_code: int) -> str:
-        message = self.exit_codes.get(return_code)
-        if message is None:
-            return f"{self.executable}: ErrorCode {return_code}: Unknown Error"
-        return f'{self.executable}: "{message.strip()}"'
+def validate_encryption_policy(entries: Mapping[str, Any], *, encryption: ArchiveEncryption | None,
+                               allow_decryption: bool, rebuild: bool) -> None:
+    """Require explicit authorization before replacing or removing tracked encrypted archives."""
+    if allow_decryption and (encryption is not None or not rebuild):
+        raise ArcTreeError("--no-encryption requires --rebuild and cannot use --password-file",
+                           ExitCode.INVALID_ARGUMENTS)
+    if encryption is None and not allow_decryption and any(
+        str(entry.get("settings", "")).startswith(ENCRYPTED_SETTINGS_PREFIX) for entry in entries.values()
+    ):
+        raise ArcTreeError("This source has encrypted archives: supply --password-file, "
+                           "or explicitly use --no-encryption --rebuild", ExitCode.INVALID_ARGUMENTS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,66 +136,6 @@ def write_dry_run_summary(log: BackupLog, counts: Mapping[str, int], return_code
               + f"; RC={return_code}")
 
 
-def load_archiver_configs(config_path: Path) -> dict[str, ArchiverConfig]:
-    """Load an external JSON configuration, or built-in defaults if absent."""
-
-    try:
-        raw_config = json.loads(config_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raw_config = DEFAULT_CONFIG
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise ArcTreeError(
-            f'Cannot read configuration file "{config_path}": {error}',
-            ExitCode.INVALID_ARGUMENTS,
-        ) from error
-
-    if not isinstance(raw_config, dict):
-        raise ArcTreeError(
-            f'Configuration file "{config_path}" must contain a JSON object',
-            ExitCode.INVALID_ARGUMENTS,
-        )
-
-    volume_size = raw_config.get("volume_size_bytes")
-    raw_archivers = raw_config.get("archivers")
-    if not isinstance(volume_size, int) or volume_size <= 0:
-        raise ArcTreeError(
-            '"volume_size_bytes" must be a positive integer',
-            ExitCode.INVALID_ARGUMENTS,
-        )
-    if not isinstance(raw_archivers, dict) or not raw_archivers:
-        raise ArcTreeError(
-            '"archivers" must be a non-empty JSON object',
-            ExitCode.INVALID_ARGUMENTS,
-        )
-
-    for name, value in raw_archivers.items():
-        if not isinstance(name, str) or not name:
-            raise ArcTreeError(
-                "Every archiver name must be a non-empty string",
-                ExitCode.INVALID_ARGUMENTS,
-            )
-        if not isinstance(value, dict):
-            raise ArcTreeError(
-                f'Archiver "{name}" must be a JSON object',
-                ExitCode.INVALID_ARGUMENTS,
-            )
-
-    try:
-        return {
-            name: ArchiverConfig.from_mapping(
-                name,
-                value,
-                volume_size_bytes=volume_size,
-            )
-            for name, value in raw_archivers.items()
-        }
-    except (TypeError, ValueError) as error:
-        raise ArcTreeError(
-            f'Invalid configuration in "{config_path}": {error}',
-            ExitCode.INVALID_ARGUMENTS,
-        ) from error
-
-
 def export_config(config_path: Path) -> None:
     """Export built-in defaults without overwriting an existing file."""
 
@@ -499,7 +147,6 @@ def export_config(config_path: Path) -> None:
             f'Cannot export configuration to "{config_path}": {error}',
             ExitCode.INVALID_ARGUMENTS,
         ) from error
-
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,7 +213,6 @@ def load_ignore_rules(path: Path, *, optional: bool = False) -> tuple[IgnoreRule
         flags = re.IGNORECASE if os.name == "nt" else 0
         rules.append(IgnoreRule(re.compile(prefix + "".join(expression), flags), directories_only))
     return tuple(rules)
-
 
 
 def existing_directory(path: Path) -> Path:
@@ -702,38 +348,6 @@ def validate_unique_source_namespaces(sources: Sequence[Path]) -> None:
         )
 
 
-def resolve_executable(executable: str) -> Path:
-    """Find an archiver beside the working directory or on PATH."""
-
-    configured_path = Path(executable).expanduser()
-    explicit_path = configured_path.is_absolute() or configured_path.parent != Path(".")
-
-    names = [executable]
-    if os.name != "nt" and not explicit_path:
-        names.extend({"Rar": ("rar",), "PkZipC": ("pkzipc",), "7z": ("7zz",)}.get(executable, ()))
-    candidates: list[Path] = []
-    if explicit_path:
-        candidates.append(configured_path)
-    else:
-        candidates.extend(Path.cwd() / name for name in names)
-        if os.name == "nt" and configured_path.suffix.lower() != ".exe":
-            candidates.append(Path.cwd() / f"{configured_path}.exe")
-
-    for candidate in candidates:
-        if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
-            return candidate.resolve()
-
-    located = next((path for name in names if (path := shutil.which(name)) is not None), None)
-    if located is None and os.name == "nt" and not configured_path.suffix:
-        located = shutil.which(f"{executable}.exe")
-    if located is None:
-        raise ArcTreeError(
-            f'Archiver executable "{executable}" not found in the working directory or PATH',
-            ExitCode.ARCHIVER_NOT_FOUND,
-        )
-    return Path(located).resolve()
-
-
 def timestamp(*, for_filename: bool = False) -> str:
     format_string = "%Y-%m-%d_%H-%M-%S" if for_filename else "%Y-%m-%d %H:%M:%S"
     return local_now().strftime(format_string)
@@ -810,7 +424,6 @@ def relative_file_spec(source_parent: Path, directory: Path, file_mask: str) -> 
 def raise_walk_error(error: OSError) -> None:
     """Never mistake an unreadable subtree for deleted source data."""
     raise error
-
 
 
 def iter_directory_jobs(
@@ -943,20 +556,7 @@ def iter_archive_jobs(
 
 
 def is_archive_artifact(archive_name: str, file_name: str) -> bool:
-    """Match a nominal archive filename to a regular result or one of its volumes."""
-    expected_name = file_name_key(archive_name)
-    candidate_name = file_name_key(file_name)
-    archive_path = Path(expected_name)
-    if candidate_name == expected_name:
-        return True
-    if candidate_name.startswith(f"{expected_name}."):
-        if candidate_name.removeprefix(f"{expected_name}.").isdigit():
-            return True
-    if archive_path.suffix.lower() == ".rar":
-        return bool(re.fullmatch(re.escape(archive_path.stem) + r"\.part\d+" + re.escape(archive_path.suffix), candidate_name))
-    if archive_path.suffix.lower() == ".zip":
-        return bool(re.fullmatch(re.escape(archive_path.stem) + r"\.z\d+", candidate_name))
-    return False
+    return archive_common.is_archive_artifact(archive_name, file_name, platform=os.name)
 
 
 def reject_name_alias(directory: Path, name: str, existing_names: set[str]) -> None:
@@ -1328,7 +928,8 @@ def preview_job_details(executable: Path, archiver: ArchiverConfig, job: Archive
 
 
 def execute_archive_job(executable: Path, archiver: ArchiverConfig, job: ArchiveJob, *,
-                        source_parent: Path, log: BackupLog, file_count: int | None = None) -> subprocess.CompletedProcess:
+                        source_parent: Path, log: BackupLog, file_count: int | None = None,
+                        encryption: ArchiveEncryption | None = None) -> subprocess.CompletedProcess:
     """Write one staged internal archive or execute the configured external command."""
     if archiver.backend == "tar.zst":
         log.write(f"[:=>] TAR+Zstandard: {preview_job_details(executable, archiver, job, file_count=file_count)}")
@@ -1337,24 +938,10 @@ def execute_archive_job(executable: Path, archiver: ArchiverConfig, job: Archive
     with prepared_command(executable, archiver, job) as command:
         log.write(f"Command input: {command_details(command, job, file_count=file_count)}")
         log.write(f"[:=>] {subprocess.list2cmdline(command)}")
-        return run_archiver(command, cwd=source_parent)
-
-
-def windows_command_length(command: Sequence[str]) -> int:
-    """Count the serialized Windows command in UTF-16 units, including its final NUL."""
-    # Quoting adds characters; non-BMP characters occupy two Windows WCHARs.
-    return len(subprocess.list2cmdline(command).encode("utf-16-le", errors="surrogatepass")) // 2 + 1
-
-
-def validate_command_length(command: Sequence[str]) -> None:
-    length = windows_command_length(command)
-    if os.name == "nt" and length > WINDOWS_COMMAND_LINE_LIMIT:
-        raise ArcTreeError(
-            f"Windows command line is too long: {length} UTF-16 units including NUL; "
-            f"limit is {WINDOWS_COMMAND_LINE_LIMIT}. "
-            "Configure recursive_arguments for UTF-8 @file lists, or shorten paths and archiver arguments.",
-            ExitCode.ARCHIVER_LAUNCH_FAILED,
-        )
+        # SecureZIP can request confirmation; RAR reads a repeated line as part of the password.
+        options = {"password_input": encryption.password_input * (2 if encryption.family == "zip" else 1)} \
+            if encryption is not None else {}
+        return run_archiver(command, cwd=source_parent, **options)
 
 
 def validate_file_list_names(job: ArchiveJob) -> None:
@@ -1410,24 +997,6 @@ def prepared_command(executable: Path, archiver: ArchiverConfig, job: ArchiveJob
         yield command
     finally:
         shutil.rmtree(folder)
-
-
-def run_archiver(command: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess:
-    """Wait for the direct child to stop before unwinding the destination lock."""
-    validate_command_length(command)
-    with subprocess.Popen(command, cwd=cwd) as process:
-        try:
-            while True:
-                try:
-                    # Windows console signals need Python to regain control even
-                    # when the child ignores Ctrl-C or Ctrl-Break.
-                    return subprocess.CompletedProcess(command, process.wait(timeout=0.25 if os.name == "nt" else None))
-                except subprocess.TimeoutExpired:
-                    continue
-        except KeyboardInterrupt:
-            process.kill()
-            process.wait()
-            raise
 
 
 def run_backup(
@@ -1861,6 +1430,7 @@ def compatible_archive_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
 
 def archive_settings_fingerprints(
     settings: Mapping[str, Any], archiver: ArchiverConfig, job: ArchiveJob,
+    *, encrypted: bool = False,
 ) -> tuple[str, set[str]]:
     """Match old full-command hashes only when their known layout agrees with the current job."""
     effective = dict(settings)
@@ -1897,6 +1467,8 @@ def archive_settings_fingerprints(
     for candidate in candidates:
         if compatible_archive_settings(candidate) == compatible:
             accepted.add(digest(candidate))
+    if encrypted:
+        return ENCRYPTED_SETTINGS_PREFIX + fingerprint, {ENCRYPTED_SETTINGS_PREFIX + value for value in accepted}
     return fingerprint, accepted
 
 
@@ -1906,6 +1478,7 @@ def run_incremental_backup(
     rebuild: bool = False, verify_content: bool = False, fft: bool = False,
     group_size: int | None = None, group_depth: int = 0,
     dry_run: bool = False,
+    encryption: ArchiveEncryption | None = None, allow_decryption: bool = False,
 ) -> int:
     """Checkpoint verified archives, or preview the same decisions without writes or launches."""
     state_path = destination / STATE_FILENAME
@@ -1913,13 +1486,20 @@ def run_incremental_backup(
         with backup_session(destination, incremental=True, dry_run=dry_run):
             snapshot = read_backup_state(state_path)
             state = snapshot.state
+            # Scopes keep different archivers and naming styles independent.
+            key = json.dumps([os.path.normcase(str(source)), archiver.name, use_slash], ensure_ascii=False)
+            entries = state["sources"].setdefault(key, {})
+            validate_encryption_policy(entries, encryption=encryption, allow_decryption=allow_decryption, rebuild=rebuild)
+            if encryption is not None and not rebuild and not dry_run:
+                for entry in entries.values():
+                    if str(entry.get("settings", "")).startswith(ENCRYPTED_SETTINGS_PREFIX):
+                        artifacts = find_archive_artifacts(destination / entry["archive"])
+                        if artifacts:
+                            check_encrypted_archive(executable, encryption, destination / entry["archive"], headers_only=True)
             for code, message in snapshot.issues:
                 print(f"Warning [{code}]: {message}", file=sys.stderr)
             if snapshot.exists and snapshot.issues and not dry_run:
                 save_backup_state(state_path, state)
-            # Scopes keep different archivers and naming styles independent.
-            key = json.dumps([os.path.normcase(str(source)), archiver.name, use_slash], ensure_ascii=False)
-            entries = state["sources"].setdefault(key, {})
             settings = asdict(archiver)
             if archiver.backend == "command":
                 # Preserve existing command fingerprints when adding internal-backend fields.
@@ -1940,6 +1520,9 @@ def run_incremental_backup(
                 if dry_run:
                     log.write(f'ArcTree backup dry run (incremental): "{source}" -> "{destination}"')
                     log.write("REMOVE actions depend on successful backup and a final source-tree check.")
+                if encryption is not None:
+                    log.write("Encryption: contents and internal names"
+                              + ("; password checks are not run in dry run" if dry_run else ""))
                 log.write(f"[:>>] {timestamp()} {subprocess.list2cmdline(list(invocation))}")
                 if group_size is not None:
                     log.write(f"Grouping: subtree size < {group_size} bytes, depth > {group_depth} (root = 0)")
@@ -1976,7 +1559,8 @@ def run_incremental_backup(
                     relative = job.directory.relative_to(source).as_posix()
                     previous = entries.get(relative, {})
                     artifacts = artifact_snapshot(job.archive_path)
-                    job_fingerprint, compatible_fingerprints = archive_settings_fingerprints(settings, archiver, job)
+                    job_fingerprint, compatible_fingerprints = archive_settings_fingerprints(
+                        settings, archiver, job, encrypted=encryption is not None)
                     same_settings = previous.get("settings") in compatible_fingerprints
                     if (not rebuild and not previous.get("pending") and same_settings
                         and snapshots_match(previous.get("files"), before, fft=fft) and artifacts
@@ -1991,7 +1575,7 @@ def run_incremental_backup(
                             log.write(f'[:==] {timestamp()} Unchanged: "{job.directory}"')
                         continue
                     old_files = previous.get("files", {})
-                    must_rebuild = (rebuild or archiver.backend == "tar.zst" or previous.get("pending") or not same_settings
+                    must_rebuild = (rebuild or encryption is not None or archiver.backend == "tar.zst" or previous.get("pending") or not same_settings
                         or not artifacts or set(artifacts) != {job.archive_path.name}
                         or not snapshots_match(previous.get("artifacts"), artifacts, fft=fft)
                         or bool(set(old_files) - set(before))
@@ -2019,6 +1603,7 @@ def run_incremental_backup(
                             (removed, "source files removed"),
                             (set(artifacts) != {job.archive_path.name}, "split archive must be rebuilt"),
                             (previous.get("archive") != job.archive_path.name, "archive name changed"),
+                            (encryption is not None, "encrypted archives are rebuilt when files change"),
                             (archiver.backend == "tar.zst", "tar.zst archives cannot be updated"),
                         ) if condition), "source files changed")
                         write_dry_run_action(log, counts, action, job.archive_path, source=job.directory,
@@ -2036,6 +1621,9 @@ def run_incremental_backup(
                                         staging.name: {"archive": job.archive_path.name}}
                     entries[relative] = {**previous, "archive": previous.get("archive", job.archive_path.name),
                                          "pending": True, "work_directories": work_directories}
+                    if encryption is not None:
+                        # Persist the intent before the child starts, including a failed first encryption.
+                        entries[relative]["settings"] = job_fingerprint
                     save_backup_state(state_path, state)
                     log.write(f'[:->] {timestamp()} {"Rebuild" if must_rebuild else "Update"}: "{job.directory}"'
                               + (f"; {detail}" if job.recursive else ""))
@@ -2051,7 +1639,7 @@ def run_incremental_backup(
                         staged_job = replace(job, archive_path=staged_path)
                         operation = "running the archiver"
                         result = execute_archive_job(executable, archiver, staged_job,
-                            source_parent=source.parent, log=log, file_count=len(before))
+                            source_parent=source.parent, log=log, file_count=len(before), encryption=encryption)
                         if result.returncode != 0:
                             log.write(f"[:!{result.returncode}] {archiver.error_message(result.returncode)}; previous archive retained")
                             highest = max(highest, abs(result.returncode))
@@ -2062,6 +1650,10 @@ def run_incremental_backup(
                             highest = max(highest, int(ExitCode.ARCHIVE_NOT_CREATED))
                             shutil.rmtree(staging)
                             continue
+                        if encryption is not None:
+                            operation = "testing the encrypted archive"
+                            log.write("Checking encrypted archive with the supplied password")
+                            check_encrypted_archive(executable, encryption, staged_path)
                         operation = "checking source files after archiving"
                         after = file_snapshot(job, archiver, ignore_rules, source, hashes=verify_content)
                         if before != after:
@@ -2546,6 +2138,13 @@ def create_argument_parser() -> argparse.ArgumentParser:
         help='file types to store without compression, in the archiver\'s format '
              '(RAR: "jpg;mov;mp3;mp4;rar;zip;7z"); warn and ignore if unsupported',
     )
+    encryption_options = parser.add_mutually_exclusive_group()
+    encryption_options.add_argument("--password-file", type=Path, metavar="FILE",
+                                    help="encrypt contents and internal names using one UTF-8 passphrase; implies --incremental")
+    encryption_options.add_argument("--no-encryption", action="store_true",
+                                    help="explicitly remove encryption; requires --rebuild")
+    parser.add_argument("--fips", action="store_true",
+                        help="enable SecureZIP FIPS mode; requires --password-file and PkZipC")
     name_style = parser.add_mutually_exclusive_group()
     name_style.add_argument(
         "-s",
@@ -2644,13 +2243,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fft=arguments.fft,
             )
         if arguments.export_config is not None:
-            if arguments.dry_run:
-                raise ArcTreeError("--dry-run cannot be combined with --export-config", ExitCode.INVALID_ARGUMENTS)
+            if arguments.dry_run or arguments.password_file is not None or arguments.no_encryption or arguments.fips:
+                raise ArcTreeError("--export-config cannot be combined with --dry-run or encryption options",
+                                   ExitCode.INVALID_ARGUMENTS)
             export_config(arguments.export_config)
             print(f'Configuration exported to "{arguments.export_config}"')
             return 0
         if arguments.source_path is None or arguments.destination_path is None:
             parser.error("sourcePath and destPath are required unless --export-config is used")
+        validate_encryption_policy({}, encryption=None, allow_decryption=arguments.no_encryption,
+                                   rebuild=arguments.rebuild)
         archivers = load_archiver_configs(arguments.config)
         if arguments.archiver not in archivers:
             available = ", ".join(sorted(archivers))
@@ -2681,8 +2283,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             validate_source_and_destination(source, destination)
         validate_unique_source_namespaces(sources)
         incremental = bool(arguments.incremental or arguments.rebuild or arguments.verify_content
-                           or arguments.fft or arguments.group_size is not None or archiver.backend == "tar.zst")
+                           or arguments.fft or arguments.group_size is not None or archiver.backend == "tar.zst"
+                           or arguments.password_file is not None)
         validate_backup_destination(destination, incremental=incremental)
+        archiver, encryption = configure_encryption(archiver, arguments.password_file, fips=arguments.fips,
+                                                    sources=sources, destination=destination)
+        if incremental or arguments.no_encryption:
+            try:
+                saved = read_backup_state(destination / STATE_FILENAME).state
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                raise ArcTreeError(f'Cannot read backup state: {error}', ExitCode.BACKUP_STATE_ERROR) from error
+            for source in sources:
+                key = json.dumps([os.path.normcase(str(source)), archiver.name, arguments.use_slash], ensure_ascii=False)
+                validate_encryption_policy(saved["sources"].get(key, {}), encryption=encryption,
+                                           allow_decryption=arguments.no_encryption, rebuild=arguments.rebuild)
 
         common_rules = load_ignore_rules(arguments.exclude_from) if arguments.exclude_from else ()
         source_rules = {
@@ -2720,6 +2334,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             backup_runner = run_incremental_backup if incremental else run_backup
             extra_options = {"rebuild": arguments.rebuild, "verify_content": arguments.verify_content, "fft": arguments.fft} if backup_runner is run_incremental_backup else {}
+            if encryption is not None:
+                extra_options["encryption"] = encryption
+            if arguments.no_encryption:
+                extra_options["allow_decryption"] = True
             if arguments.group_size is not None:
                 extra_options.update(group_size=arguments.group_size, group_depth=group_depth)
             if arguments.dry_run:
