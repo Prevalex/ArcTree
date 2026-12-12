@@ -81,7 +81,7 @@ class EditableInstallationTests(unittest.TestCase):
             payload = b"installed tar.zst workflow\x00"
             (source / "data.bin").write_bytes(payload)
             missing = cli("arctree", "backup", source, destination, "--archiver", "tar.zst", expected=104)
-            self.assertIn(".[tar-zst]", missing.stderr)
+            self.assertIn('pipx install --force "arctree[tar-zst]"', missing.stderr)
             self.assertEqual([], list(destination.iterdir()))
 
             run(python, "-m", "pip", "install", "--disable-pip-version-check", "-e", str(repository) + "[tar-zst]")
