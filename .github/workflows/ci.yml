@@ -87,4 +87,6 @@ jobs:
       - name: Check wheel and sdist outside the checkout
         env:
           ARCTREE_TEST_DIST: '1'
+          # pipx rejects existing interpreters below the runner's world-writable /opt tool cache.
+          ARCTREE_TEST_PYTHON: ${{ runner.os == 'Linux' && '/usr/bin/python3' || '' }}
         run: python -m unittest discover -s tests -p test_distribution.py -v

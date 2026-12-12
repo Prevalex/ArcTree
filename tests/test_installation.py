@@ -43,6 +43,7 @@ class EditableInstallationTests(unittest.TestCase):
             scripts = environment / ("Scripts" if os.name == "nt" else "bin")
             python = scripts / ("python.exe" if os.name == "nt" else "python")
             child_env = {key: value for key, value in os.environ.items() if key.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+            child_env["PYTHONUTF8"] = "1"
 
             def run(*command, expected=0):
                 result = subprocess.run([str(item) for item in command], cwd=root, env=child_env,

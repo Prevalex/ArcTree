@@ -69,7 +69,8 @@ class DistributionTests(unittest.TestCase):
                     command = root / "bin" / (name + ".exe" if os.name == "nt" else name)
                     return run(command, *arguments, expected=expected)
 
-                pipx("install", "--python", sys.executable, distribution)
+                application_python = os.environ.get("ARCTREE_TEST_PYTHON") or sys.executable
+                pipx("install", "--python", application_python, distribution)
                 installed = root / "pipx" / "venvs" / "arctree"
                 python = installed / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
                 # A caller's configuration and namespace directory must not replace the installed package or defaults.
@@ -103,7 +104,7 @@ class DistributionTests(unittest.TestCase):
                 self.assertIn('pipx install --force "arctree[tar-zst]"', missing.stderr)
                 self.assertEqual([], list(destination.iterdir()))
 
-                pipx("install", "--force", "--python", sys.executable, f"arctree[tar-zst] @ {distribution.as_uri()}")
+                pipx("install", "--force", f"arctree[tar-zst] @ {distribution.as_uri()}")
                 pipx("runpip", "arctree", "check")
                 cli("arctree", "backup", source, destination, "--archiver", "tar.zst")
                 run(python, "-c", "import io, sys, tarfile, zstandard; "
