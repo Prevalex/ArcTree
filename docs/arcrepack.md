@@ -13,9 +13,9 @@ Python 3.12+, в Windows — 3.12.10+ или 3.13+: для закрытых вр
 нужна поддержка Windows ACL при создании каталога с режимом `0700`.
 Дополнительных Python-пакетов нет.
 
-После [установки через pip](../README.md#установка-через-pip) можно вызывать
-`arcrepack source.zip result.7z` из любого каталога; все параметры приведённых
-ниже команд `python ArcRePack.py ...` применимы к `arcrepack ...`.
+После [установки через pipx](../README.md#установка-через-pipx) можно вызывать
+`arcrepack source.zip result.7z` из любого каталога. Для запуска из исходников
+замените `arcrepack` на `python ArcRePack.py`; параметры совпадают.
 
 | Формат | Чтение и проверка содержимого | Создание |
 | --- | --- | --- |
@@ -47,15 +47,15 @@ PkZipC: 7-Zip 25.01 такой архив не открывает. Обход ч
 Папка результата должна существовать. Расширение результата выбирает формат:
 
 ```text
-python ArcRePack.py -h
-python ArcRePack.py source.zip result.7z
-python ArcRePack.py source.7z result.rar --config D:\Config\ArcTree-work.json
-python ArcRePack.py source.rar result.zip --password-file D:\Secrets\new.pass
-python ArcRePack.py source.rar result.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
-python ArcRePack.py source.7z changed.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
-python ArcRePack.py source.zip decrypted.zip --input-password-file D:\Secrets\old.pass --no-encryption
-python ArcRePack.py source.rar encrypted.zip --input-password-file D:\Secrets\old.pass --fips
-python ArcRePack.py source.zip result.7z --overwrite
+arcrepack -h
+arcrepack source.zip result.7z
+arcrepack source.7z result.rar --config D:\Config\ArcTree-work.json
+arcrepack source.rar result.zip --password-file D:\Secrets\new.pass
+arcrepack source.rar result.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
+arcrepack source.7z changed.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
+arcrepack source.zip decrypted.zip --input-password-file D:\Secrets\old.pass --no-encryption
+arcrepack source.rar encrypted.zip --input-password-file D:\Secrets\old.pass --fips
+arcrepack source.zip result.7z --overwrite
 ```
 
 `--input-password-file` открывает вход; `--password-file` задаёт пароль

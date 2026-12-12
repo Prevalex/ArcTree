@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import signal
 import sys
 import tarfile
@@ -20,9 +21,13 @@ from arctree import rename_slash as RenameArchiveSlash
 
 
 def directory_snapshot(directory: Path) -> dict:
+    # Path.walk failure injection must not affect the independent before/after snapshot on Python 3.12.
+    paths = [directory]
+    for parent, directories, files in os.walk(directory):
+        paths.extend(Path(parent) / name for name in (*directories, *files))
     return {path.relative_to(directory).as_posix():
             (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
-            for path in [directory, *directory.rglob("*")]}
+            for path in paths}
 
 
 class ConfigTests(unittest.TestCase):
@@ -712,7 +717,7 @@ class ArchiveCleanupTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.destination = Path(temporary.name) / "Backup"
+        self.destination = Path(temporary.name).resolve() / "Backup"
         self.destination.mkdir()
         self.state_path = self.destination / ArcTree.STATE_FILENAME
         self.state = {"version": 1, "sources": {"Source": {}}}
@@ -2819,7 +2824,7 @@ class IncrementalTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.source = self.root / "Source"
         self.destination = self.root / "Backup"
         self.source.mkdir()

@@ -18,10 +18,81 @@ ArcTree создаёт отдельный архив для каждой пап�
 устанавливается отдельно и не требуется для RAR, ZIP и 7z.
 NTFS-потоки (ADS) не поддерживаются: сохраняется основное содержимое файлов.
 
-## Установка через pip
+## Установка через pipx
 
-Из корня репозитория установите обе утилиты и миграцию имён в выбранное
-Python-окружение:
+Основной способ установки — пакет `arctree` из PyPI в отдельном окружении
+[pipx](https://pipx.pypa.io/stable/how-to/install-pipx.html).
+Нужен установленный Python 3.12+; для ArcRePack в Windows — 3.12.10+ или 3.13+.
+Если pipx ещё не установлен, в Windows выполните:
+
+```powershell
+py -m pip install --user pipx
+py -m pipx ensurepath
+```
+
+В Ubuntu/Debian установите pipx через `sudo apt install pipx`, в macOS —
+`brew install pipx`, затем выполните `pipx ensurepath`. Откройте новый терминал.
+После первого выпуска в PyPI:
+
+```text
+pipx install arctree
+arctree -h
+arcrepack -h
+arctree-rename-slash -h
+```
+
+ArcRePack входит в базовую установку: команда `arcrepack` создаётся вместе
+с `arctree`, отдельный extra для неё не требуется.
+
+Все три команды доступны из любого каталога без активации окружения.
+Если pipx выбирает старый Python, укажите установленный подходящий интерпретатор,
+например `pipx install --python 3.13 arctree`.
+Для новой установки с поддержкой `tar.zst`:
+
+```text
+pipx install "arctree[tar-zst]"
+```
+
+Чтобы добавить extra к существующей установке, выполните
+`pipx install --force "arctree[tar-zst]"`. Обновление — `pipx upgrade arctree`,
+удаление всех трёх команд — `pipx uninstall arctree`.
+pipx не устанавливает внешние архиваторы: RAR, ZIP и 7z требуют программ в `PATH`.
+Используются встроенные профили либо явный `--config FILE`; JSON из текущего
+каталога автоматически не подхватывается. Например:
+
+```text
+arctree backup --export-config D:\Config\ArcTree-work.json
+arctree backup SOURCE DESTINATION --config D:\Config\ArcTree-work.json
+arcrepack source.zip result.7z --config D:\Config\ArcTree-work.json
+```
+
+Папка для экспортируемого JSON должна существовать. Форматы архивов и состояния
+при установке или обновлении пакета не меняются.
+Лицензия проекта — [MIT](https://github.com/Prevalex/ArcTree/blob/main/LICENSE).
+
+### Дополнительный вариант: GitHub
+
+До первого выпуска в PyPI и для установки текущего `main` используйте GitHub.
+Нужен Git; для приватного репозитория также нужен настроенный доступ:
+
+```text
+pipx install "git+https://github.com/Prevalex/ArcTree.git"
+```
+
+Можно выбрать выпущенный тег или extra:
+
+```text
+pipx install "git+https://github.com/Prevalex/ArcTree.git@v0.1.0"
+pipx install "arctree[tar-zst] @ git+https://github.com/Prevalex/ArcTree.git"
+```
+
+Это альтернативы установке из PyPI. Для смены источника существующей установки
+добавьте `--force`. `pipx upgrade arctree` обновляет выбранный источник;
+закреплённый тег остаётся закреплённым.
+
+### Установка для разработки через pip
+
+Из корня репозитория установите утилиты в выбранное Python-окружение:
 
 ```text
 python -m pip install -e .
@@ -43,7 +114,7 @@ python -m venv .venv
 
 `-e` связывает установку с этой рабочей копией: правки Python-файлов действуют
 сразу. После изменения метаданных, зависимостей или списка команд в
-[`pyproject.toml`](pyproject.toml) повторите установку; каталог репозитория
+[`pyproject.toml`](https://github.com/Prevalex/ArcTree/blob/main/pyproject.toml) повторите установку; каталог репозитория
 должен оставаться на месте. Этот режим описан в
 [документации pip](https://pip.pypa.io/en/stable/topics/local-project-installs/#editable-installs).
 Прежние команды `python ArcTree.py ...`, `python ArcRePack.py ...` и
@@ -83,26 +154,26 @@ arcrepack source.zip result.7z --config D:\Config\ArcTree-work.json
 Пакет устанавливается из `src/`; Python-импорты используют пространство имён
 `arctree`, например `from arctree import backup, repack`.
 
-- [backup.py](src/arctree/backup.py) — планирование backup, состояние и CLI ArcTree;
-- [repack.py](src/arctree/repack.py) — самостоятельная перепаковка и её CLI;
-- [archive_common.py](src/arctree/archive_common.py) — общие профили и запуск архиваторов;
-- [rename_slash.py](src/arctree/rename_slash.py) — миграция имён архивов;
+- [backup.py](https://github.com/Prevalex/ArcTree/blob/main/src/arctree/backup.py) — планирование backup, состояние и CLI ArcTree;
+- [repack.py](https://github.com/Prevalex/ArcTree/blob/main/src/arctree/repack.py) — самостоятельная перепаковка и её CLI;
+- [archive_common.py](https://github.com/Prevalex/ArcTree/blob/main/src/arctree/archive_common.py) — общие профили и запуск архиваторов;
+- [rename_slash.py](https://github.com/Prevalex/ArcTree/blob/main/src/arctree/rename_slash.py) — миграция имён архивов;
 - `tests/` — проверки поведения и установки, `docs/adr/` — решения.
 
 Корневые обёртки не устанавливаются как отдельные модули. `2usr.cmd` теперь
 выполняет editable-установку в выбранный Python вместо копирования исходников
 в `C:\USR\CMD\PYT`. Windows-обёртка с именем `ArcTree.cmd` должна вызывать
 `arctree.exe`, чтобы поиск команды не вернул саму `.cmd`.
-Границы пакета и совместимость описаны в [ADR 012](docs/adr/012-src-package-layout.md).
+Границы пакета и совместимость описаны в [ADR 012](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/012-src-package-layout.md).
 
 ## Перепаковка ArcRePack
 
-[ArcRePack.py](ArcRePack.py) — самостоятельная утилита перепаковки ZIP, RAR и
+[ArcRePack.py](https://github.com/Prevalex/ArcTree/blob/main/ArcRePack.py) — самостоятельная утилита перепаковки ZIP, RAR и
 7z в любой из этих форматов, включая смену пароля без смены формата:
 
 ```text
-python ArcRePack.py source.zip result.7z
-python ArcRePack.py source.rar result.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
+arcrepack source.zip result.7z
+arcrepack source.rar result.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
 ```
 
 Она использует общие настройки ArcTree, сохраняет исходный архив и проверяет
@@ -111,8 +182,8 @@ python ArcRePack.py source.rar result.7z --input-password-file D:\Secrets\old.pa
 пароль; снятие защиты требует `--no-encryption`. Существующий результат
 заменяется только с `--overwrite`.
 Зависимости, тома, ограничения метаданных и повторный запуск описаны в
-[руководстве ArcRePack](docs/arcrepack.md); границы общего модуля — в
-[ADR 011](docs/adr/011-shared-archive-operations.md).
+[руководстве ArcRePack](https://github.com/Prevalex/ArcTree/blob/main/docs/arcrepack.md); границы общего модуля — в
+[ADR 011](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/011-shared-archive-operations.md).
 
 ### Пути и имена в Linux/macOS
 
@@ -162,19 +233,19 @@ Windows-пользователей; это относится и к открыт
 Справка выводится отдельно для каждого режима:
 
 ```text
-python ArcTree.py -h
-python ArcTree.py backup -h
-python ArcTree.py status -h
-python ArcTree.py archive -h
-python ArcTree.py archive cleanup -h
+arctree -h
+arctree backup -h
+arctree status -h
+arctree archive -h
+arctree archive cleanup -h
 ```
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION
-python ArcTree.py backup SOURCE DESTINATION --archiver 7z
-python ArcTree.py backup SOURCE DESTINATION --archiver zip --square
-python ArcTree.py backup SOURCE DESTINATION --archiver tar.zst
-python ArcTree.py backup @backup.lst DESTINATION
+arctree backup SOURCE DESTINATION
+arctree backup SOURCE DESTINATION --archiver 7z
+arctree backup SOURCE DESTINATION --archiver zip --square
+arctree backup SOURCE DESTINATION --archiver tar.zst
+arctree backup @backup.lst DESTINATION
 ```
 
 Обе папки должны существовать. `DESTINATION` должна находиться вне исходного
@@ -187,11 +258,11 @@ python ArcTree.py backup @backup.lst DESTINATION
 также принимаются как явное указание формата по умолчанию.
 
 Для перехода с прежнего разделителя `∕` (`DIVISION SLASH`, `U+2215`)
-остановите ArcTree и запустите [RenameArchiveSlash.py](RenameArchiveSlash.py):
+остановите ArcTree и запустите [RenameArchiveSlash.py](https://github.com/Prevalex/ArcTree/blob/main/RenameArchiveSlash.py):
 
 ```text
-python RenameArchiveSlash.py A:\Arc --dry-run
-python RenameArchiveSlash.py A:\Arc
+arctree-rename-slash A:\Arc --dry-run
+arctree-rename-slash A:\Arc
 ```
 
 Скрипт заменяет символ во всех именах файлов непосредственно в назначении,
@@ -203,7 +274,7 @@ python RenameArchiveSlash.py A:\Arc
 для восстановления. Без состояния скрипт только переименовывает файлы.
 При частичном сбое повторите тот же скрипт; если осталась блокировка от его
 прерванного запуска, добавьте `--force`. `--dry-run` не меняет файлы и состояние.
-Переход описан в [ADR о разделителе имён](docs/adr/007-fullwidth-archive-separator.md).
+Переход описан в [ADR о разделителе имён](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/007-fullwidth-archive-separator.md).
 
 Папки без непосредственных файлов не архивируются. Также пропускаются папки,
 содержащие только `desktop.ini` и/или `thumbs.db`, а также служебные каталоги
@@ -214,7 +285,7 @@ python RenameArchiveSlash.py A:\Arc
 Вместо одной исходной папки можно передать имя UTF-8-файла с префиксом `@`:
 
 ```text
-python ArcTree.py backup @backup.lst D:\!
+arctree backup @backup.lst D:\!
 ```
 
 Пример `backup.lst`:
@@ -246,8 +317,8 @@ D:\aLX
 архиватора:
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION --group-size 100MB --group-depth 3
-python ArcTree.py backup @backup.lst DESTINATION --group-size 100MiB --group-depth 3 --store-only "jpg;mp4;zip;rar;7z"
+arctree backup SOURCE DESTINATION --group-size 100MB --group-depth 3
+arctree backup @backup.lst DESTINATION --group-size 100MiB --group-depth 3 --store-only "jpg;mp4;zip;rar;7z"
 ```
 
 `--group-size SIZE` разрешает архивировать папку вместе со всеми подпапками,
@@ -280,17 +351,21 @@ ArcTree выбирает самый верхний подходящий ката
 настройки RAR, 7z, PKZIP и внутреннего `tar.zst`.
 Без `--group-size` сохраняется прежнее разбиение по отдельным папкам.
 Решение о выборе границ и формате состояния описано в
-[ADR об объединении поддеревьев](docs/adr/001-small-subtree-archives.md).
+[ADR об объединении поддеревьев](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/001-small-subtree-archives.md).
 
 ## TAR + Zstandard
 
-Установите необязательную зависимость в тот Python, которым запускаете ArcTree:
+Для новой установки выберите `pipx install "arctree[tar-zst]"`. Если базовый
+пакет уже установлен через pipx, добавьте extra:
 
 ```text
-python -m pip install -r requirements-tar-zst.txt
-python ArcTree.py backup SOURCE DESTINATION --archiver tar.zst
-python ArcTree.py backup SOURCE DESTINATION --archiver tar.zst --group-size 100MB
+pipx install --force "arctree[tar-zst]"
+arctree backup SOURCE DESTINATION --archiver tar.zst
+arctree backup SOURCE DESTINATION --archiver tar.zst --group-size 100MB
 ```
+
+При разработке используйте `python -m pip install -e ".[tar-zst]"` в своём
+окружении; `requirements-tar-zst.txt` остаётся источником ограничения версии.
 
 `tar.zst` использует стандартный `tarfile` и нативную библиотеку Zstandard
 через пакет `zstandard`. Внешние процессы и промежуточный `.tar` не создаются.
@@ -321,17 +396,17 @@ python ArcTree.py backup SOURCE DESTINATION --archiver tar.zst --group-size 100M
 не сохраняются. Тома, шифрование и выборочное отключение сжатия не поддерживаются:
 `volume_size_bytes` не применяется, а `--store-only` выдаёт предупреждение
 и игнорируется. NTFS-потоки, Windows ACL и время создания/доступа автоматически
-не сохраняются. Решение описано в [ADR](docs/adr/009-internal-tar-zstd.md).
+не сохраняются. Решение описано в [ADR](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/009-internal-tar-zstd.md).
 
 ## Повторные и инкрементальные запуски
 
 Чтобы не запускать архиватор для неизменившихся папок, добавьте `--incremental`:
 
 ```text
-python ArcTree.py backup @C:\usr\cmd\ArcTree.lst D:\Backup --incremental
-python ArcTree.py backup SOURCE DESTINATION --rebuild
-python ArcTree.py backup SOURCE DESTINATION --incremental --verify-content
-python ArcTree.py backup @C:\usr\cmd\ArcTree.lst D:\Backup --incremental --fft
+arctree backup @C:\usr\cmd\ArcTree.lst D:\Backup --incremental
+arctree backup SOURCE DESTINATION --rebuild
+arctree backup SOURCE DESTINATION --incremental --verify-content
+arctree backup @C:\usr\cmd\ArcTree.lst D:\Backup --incremental --fft
 ```
 
 `--rebuild` принудительно пересоздаёт все выбранные архивы и подразумевает
@@ -381,7 +456,7 @@ SHA-256 и автоматически переходит в версию `2` п�
 backup, даже если все архивы пропускаются. SHA-256 обнаруживает повреждение
 данных; копия на том же диске не заменяет резервное копирование самого диска.
 Формат и порядок записи описаны в
-[ADR о целостности состояния](docs/adr/004-state-integrity-and-redundancy.md).
+[ADR о целостности состояния](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/004-state-integrity-and-redundancy.md).
 
 После появления любой из двух копий состояния вся папка назначения требует
 инкрементального режима. Обычный `backup` в неё запрещён и завершается кодом
@@ -396,7 +471,7 @@ backup, даже если все архивы пропускаются. SHA-256 
 не разрешает перейти к обычному режиму. Ошибку чтения состояния нужно
 исправить отдельно. Для архивов без состояния прежний режим неизвестен.
 Переход обычной папки назначения в инкрементальный режим разрешён.
-Решение описано в [ADR о защите режима backup](docs/adr/003-backup-mode-protection.md).
+Решение описано в [ADR о защите режима backup](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/003-backup-mode-protection.md).
 
 При первом запуске без состояния существующие архивы выбранных непустых
 папок пересоздаются, чтобы получить известный точный состав. Ранее созданные
@@ -459,7 +534,7 @@ backup, даже если все архивы пропускаются. SHA-256 
 Старые группы 7z с точным списком и `-spf` сохраняются. Если прежнюю команду
 по хешу распознать нельзя, применяется безопасное пересоздание.
 Архивы без состояния, требующие исправления путей, пересоздайте через `--rebuild`.
-Правила совместимости описаны в [ADR](docs/adr/008-compression-profile-compatibility.md).
+Правила совместимости описаны в [ADR](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/008-compression-profile-compatibility.md).
 
 Новые инкрементальные запуски сохраняют в записи архива `work_directories`:
 имя каждого рабочего каталога и имя целевого архива. Связь записывается до
@@ -533,9 +608,9 @@ RAR может вернуть код `6` (`File open error`) с сообщени
 применяется ко всем архивам и источникам текущего запуска:
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION --password-file D:\Secrets\backup.pass
-python ArcTree.py backup SOURCE DESTINATION --archiver 7z --password-file D:\Secrets\backup.pass
-python ArcTree.py backup SOURCE DESTINATION --archiver zip --password-file D:\Secrets\backup.pass --fips
+arctree backup SOURCE DESTINATION --password-file D:\Secrets\backup.pass
+arctree backup SOURCE DESTINATION --archiver 7z --password-file D:\Secrets\backup.pass
+arctree backup SOURCE DESTINATION --archiver zip --password-file D:\Secrets\backup.pass --fips
 ```
 
 Файл пароля должен находиться вне всех исходных деревьев и назначения.
@@ -590,8 +665,8 @@ ANSI и OEM UTF-8; в остальных конфигурациях исполь
 Старый пароль для пересоздания из источников не нужен:
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION --password-file D:\Secrets\backup.pass --rebuild
-python ArcTree.py backup SOURCE DESTINATION --no-encryption --rebuild
+arctree backup SOURCE DESTINATION --password-file D:\Secrets\backup.pass --rebuild
+arctree backup SOURCE DESTINATION --no-encryption --rebuild
 ```
 
 Вторая команда явно снимает шифрование. Простое отсутствие `--password-file`
@@ -619,7 +694,7 @@ ZIP SecureZIP с зашифрованным центральным катало�
 распаковщика: установленный 7-Zip 25.01 его не открыл. Для восстановления
 таких ZIP используйте SecureZIP; для RAR и 7z — совместимый архиватор.
 После восстановления проверяйте данные до удаления резервной копии.
-Решение и границы описаны в [ADR о шифровании](docs/adr/010-archive-encryption.md).
+Решение и границы описаны в [ADR о шифровании](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/010-archive-encryption.md).
 
 ## Предварительный план резервного копирования
 
@@ -627,9 +702,9 @@ ZIP SecureZIP с зашифрованным центральным катало�
 архиватора и изменения файлов:
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION --incremental --dry-run
-python ArcTree.py backup @backup.lst DESTINATION --group-size 100MB --group-depth 3 --dry-run
-python ArcTree.py backup SOURCE DESTINATION --rebuild --dry-run
+arctree backup SOURCE DESTINATION --incremental --dry-run
+arctree backup @backup.lst DESTINATION --group-size 100MB --group-depth 3 --dry-run
+arctree backup SOURCE DESTINATION --rebuild --dry-run
 ```
 
 План печатается в консоль; архивы, состояние, журналы, рабочие каталоги,
@@ -676,9 +751,9 @@ python ArcTree.py backup SOURCE DESTINATION --rebuild --dry-run
 архиваторы для него не нужны:
 
 ```text
-python ArcTree.py status D:\Backup
-python ArcTree.py status D:\Backup --report D:\Reports\arctree-status.txt
-python ArcTree.py status D:\Backup --config D:\Config\ArcTree-work.json --fft
+arctree status D:\Backup
+arctree status D:\Backup --report D:\Reports\arctree-status.txt
+arctree status D:\Backup --config D:\Config\ArcTree-work.json --fft
 ```
 
 Проверяются архивы непосредственно в папке назначения и все записи
@@ -733,7 +808,7 @@ python ArcTree.py status D:\Backup --config D:\Config\ArcTree-work.json --fft
 чтения папки или записи отчёта.
 Некорректные пути и параметры сообщаются обычными кодами ошибок ArcTree.
 Решение об интерфейсе описано в
-[ADR о режимах и отчёте](docs/adr/002-command-modes-and-status.md).
+[ADR о режимах и отчёте](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/002-command-modes-and-status.md).
 
 ## Очистка незавершённых операций
 
@@ -741,15 +816,15 @@ python ArcTree.py status D:\Backup --config D:\Config\ArcTree-work.json --fft
 ей не нужны. `--unfinished` обязателен и явно ограничивает выбор:
 
 ```text
-python ArcTree.py archive cleanup DESTINATION --unfinished --dry-run
-python ArcTree.py archive cleanup DESTINATION --unfinished
+arctree archive cleanup DESTINATION --unfinished --dry-run
+arctree archive cleanup DESTINATION --unfinished
 ```
 
 После сбоя добавьте `--force`, если осталась блокировка:
 
 ```text
-python ArcTree.py archive cleanup DESTINATION --unfinished --force --dry-run
-python ArcTree.py archive cleanup DESTINATION --unfinished --force
+arctree archive cleanup DESTINATION --unfinished --force --dry-run
+arctree archive cleanup DESTINATION --unfinished --force
 ```
 
 `--force` разрешает занять оставшийся `.arctree-state.lock`, только если
@@ -769,7 +844,7 @@ PID, неизвестный владелец, ошибка доступа, др�
 Настоящий запуск повторно проверяет владельца под системной блокировкой и
 занимает тот же файл до начала очистки. `--force` доступен только у
 `archive cleanup`; проверки состояния, владения архивами и правила карантина
-сохраняются. Протокол описан в [ADR о восстановлении блокировки](docs/adr/006-stale-lock-recovery.md).
+сохраняются. Протокол описан в [ADR о восстановлении блокировки](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/006-stale-lock-recovery.md).
 
 | Маркер плана | Действие |
 | --- | --- |
@@ -812,7 +887,7 @@ PID, неизвестный владелец, ошибка доступа, др�
 оставленные объекты с предупреждениями; `108` — блокировка, ошибка состояния
 или файловой операции. Отсутствие проверенной копии состояния запрещает
 очистку. Правила владения и карантина описаны в
-[ADR об очистке](docs/adr/005-unfinished-archive-cleanup.md).
+[ADR об очистке](https://github.com/Prevalex/ArcTree/blob/main/docs/adr/005-unfinished-archive-cleanup.md).
 
 ## Исключения
 
@@ -820,7 +895,7 @@ PID, неизвестный владелец, ошибка доступа, др�
 Дополнительные общие правила можно передать через `--exclude-from FILE`:
 
 ```text
-python ArcTree.py backup @backup.lst D:\Backup --exclude-from common.ignore
+arctree backup @backup.lst D:\Backup --exclude-from common.ignore
 ```
 
 Правила из обоих файлов складываются и применяются относительно корня каждого
@@ -868,7 +943,7 @@ build/**/*.log
 `--store-only LIST` (также принимается `-store-only`):
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION --store-only "jpg;jpeg;mov;mp3;mp4;rar;zip;7z"
+arctree backup SOURCE DESTINATION --store-only "jpg;jpeg;mov;mp3;mp4;rar;zip;7z"
 ```
 
 Список передаётся без преобразования в формате выбранного архиватора.
@@ -892,7 +967,7 @@ python ArcTree.py backup SOURCE DESTINATION --store-only "jpg;jpeg;mov;mp3;mp4;r
 ## Конфигурация архиваторов
 
 Общие команды, расширения, маски файлов и расшифровки кодов завершения встроены в
-[`src/arctree/archive_common.py`](src/arctree/archive_common.py). При запуске из
+[`src/arctree/archive_common.py`](https://github.com/Prevalex/ArcTree/blob/main/src/arctree/archive_common.py). При запуске из
 исходников или editable-установке `ArcTree.json` в корне репозитория используется
 вместо встроенных настроек. В обычной установке конфигурация задаётся через
 `--config`, без неё используются встроенные профили. Выбранный JSON используется
@@ -914,7 +989,7 @@ python ArcTree.py backup SOURCE DESTINATION --store-only "jpg;jpeg;mov;mp3;mp4;r
 а не размер тома или объём памяти. Также включены сохранение времени создания
 и доступа в 7z и трёх времён файлов в RAR. NTFS-потоки не поддерживаются;
 ключ `-os` исключён из RAR-профилей на всех платформах. Команды целиком
-приведены в [ArcTree.json](ArcTree.json).
+приведены в [ArcTree.json](https://github.com/Prevalex/ArcTree/blob/main/ArcTree.json).
 
 Профиль адаптирован к отбору файлов ArcTree: рекурсией и именами архивов
 управляет скрипт; `-ep1` у RAR и `-path=relative` у PKZIPC не переносятся,
@@ -932,11 +1007,12 @@ python ArcTree.py backup SOURCE DESTINATION --store-only "jpg;jpeg;mov;mp3;mp4;r
 Чтобы изменить настройки, экспортируйте встроенную конфигурацию:
 
 ```text
-python ArcTree.py backup --export-config
-python ArcTree.py backup --export-config D:\Config\ArcTree-work.json
+arctree backup --export-config D:\Config\ArcTree-work.json
 ```
 
-Без имени файл создаётся рядом со скриптом. Экспорт не запускает архивацию
+Для pipx задавайте путь вне окружения, чтобы конфигурация сохранялась при
+переустановке. Без имени файл создаётся в корне checkout при запуске из исходников
+или внутри установленного пакета при обычной установке. Экспорт не запускает архивацию
 и не перезаписывает существующий файл. Отредактируйте полученный JSON и
 используйте его при следующих запусках.
 
@@ -947,7 +1023,7 @@ python ArcTree.py backup --export-config D:\Config\ArcTree-work.json
 Другой файл конфигурации можно передать через `--config`:
 
 ```text
-python ArcTree.py backup SOURCE DESTINATION --config D:\Config\ArcTree-work.json
+arctree backup SOURCE DESTINATION --config D:\Config\ArcTree-work.json
 ```
 
 Каждая запись в `archivers` имеет поля:
@@ -1037,6 +1113,13 @@ ArcTree дополнительно проверяет наличие обычн�
 
 ## Проверка
 
+Выпуск через GitHub Actions, настройка PyPI и проверка wheel/sdist через pipx
+описаны в [руководстве публикации](https://github.com/Prevalex/ArcTree/blob/main/docs/publishing.md).
+Версия пакета вычисляется из Git-тега: `v0.1.0` даёт `0.1.0`. Push тега
+запускает CI → TestPyPI → проверку установки → PyPI через Trusted Publishing;
+номер в `pyproject.toml` вручную не меняется. Для сборки из исходников нужны
+Git-метаданные или sdist, опубликованный инструментом сборки.
+
 Тесты не требуют установленных архиваторов:
 
 ```text
@@ -1064,7 +1147,7 @@ python -m pip install build
 python -m build
 ```
 
-В исходный дистрибутив включены пример JSON, документация и тесты; исполняемые
+В исходный дистрибутив включены пример JSON, документация, тесты и CI workflow; исполняемые
 файлы архиваторов, локальные списки источников и тестовые архивы не включаются.
 
 Проверки реальных `tar.zst` выполняются при установленной зависимости из

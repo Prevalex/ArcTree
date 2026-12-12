@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.12', '3.13', '3.14']
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install with optional TAR writer
+        run: python -m pip install -e ".[tar-zst]"
+      - name: Run tests (including editable installation on Python 3.12)
+        env:
+          ARCTREE_TEST_INSTALL: ${{ matrix.python == '3.12' && '1' || '0' }}
+        run: python -m unittest discover -s tests -v
+
+  build:
+    name: Build wheel from sdist and check metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build twine
+      - name: Check stable, prerelease and dirty builds in an isolated Git repository
+        env:
+          ARCTREE_TEST_BUILD: '1'
+        run: python -m unittest discover -s tests -p test_release.py -v
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - name: Require distribution versions to match the release tag
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/check_release.py "$RELEASE_TAG" dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-distributions
+          path: dist/*
+          if-no-files-found: error
+
+  distribution:
+    name: pipx installation (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist/
+      - run: python -m pip install pipx
+      - name: Check wheel and sdist outside the checkout
+        env:
+          ARCTREE_TEST_DIST: '1'
+          # pipx rejects existing interpreters below the runner's world-writable /opt tool cache.
+          ARCTREE_TEST_PYTHON: ${{ runner.os == 'Linux' && '/usr/bin/python3' || '' }}
+        run: python -m unittest discover -s tests -p test_distribution.py -v

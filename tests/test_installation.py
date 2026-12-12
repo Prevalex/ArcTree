@@ -43,6 +43,7 @@ class EditableInstallationTests(unittest.TestCase):
             scripts = environment / ("Scripts" if os.name == "nt" else "bin")
             python = scripts / ("python.exe" if os.name == "nt" else "python")
             child_env = {key: value for key, value in os.environ.items() if key.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+            child_env["PYTHONUTF8"] = "1"
 
             def run(*command, expected=0):
                 result = subprocess.run([str(item) for item in command], cwd=root, env=child_env,
@@ -81,7 +82,7 @@ class EditableInstallationTests(unittest.TestCase):
             payload = b"installed tar.zst workflow\x00"
             (source / "data.bin").write_bytes(payload)
             missing = cli("arctree", "backup", source, destination, "--archiver", "tar.zst", expected=104)
-            self.assertIn(".[tar-zst]", missing.stderr)
+            self.assertIn('pipx install --force "arctree[tar-zst]"', missing.stderr)
             self.assertEqual([], list(destination.iterdir()))
 
             run(python, "-m", "pip", "install", "--disable-pip-version-check", "-e", str(repository) + "[tar-zst]")

@@ -1,15 +1,27 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=80", "setuptools-scm>=8.4"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "arctree"
-version = "0.1.0"
 description = "Directory-tree backups and ZIP/RAR/7z repacking with native archivers"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Prevalex"}]
+keywords = ["backup", "archive", "repack", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Archiving :: Backup",
+    "Topic :: Utilities",
+]
 dependencies = []
-dynamic = ["optional-dependencies"]
+dynamic = ["version", "optional-dependencies"]
 
 [project.scripts]
 arctree = "arctree.backup:run_cli"
@@ -18,6 +30,9 @@ arctree-rename-slash = "arctree.rename_slash:run_cli"
 
 [project.urls]
 Repository = "https://github.com/Prevalex/ArcTree"
+Documentation = "https://github.com/Prevalex/ArcTree#readme"
+Issues = "https://github.com/Prevalex/ArcTree/issues"
+Changelog = "https://github.com/Prevalex/ArcTree/releases"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -27,3 +42,9 @@ where = ["src"]
 
 [tool.setuptools.dynamic.optional-dependencies]
 tar-zst = {file = ["requirements-tar-zst.txt"]}
+
+[tool.setuptools_scm]
+tag_regex = '^v(?P<version>[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?)$'
+
+[tool.setuptools_scm.scm.git]
+describe_command = "git describe --dirty --tags --long --match v[0-9]*"

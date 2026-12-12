@@ -886,8 +886,9 @@ def load_zstandard():
         import zstandard
     except ImportError as error:
         raise ArcTreeError(
-            'TAR+Zstandard requires the zstandard package. From the ArcTree checkout, install the extra with: '
-            f'"{sys.executable}" -m pip install -e ".[tar-zst]"',
+            'TAR+Zstandard requires the zstandard package. For pipx, install the extra with: '
+            'pipx install --force "arctree[tar-zst]". For a pip environment: '
+            f'"{sys.executable}" -m pip install "arctree[tar-zst]"',
             ExitCode.ARCHIVER_NOT_FOUND,
         ) from error
     return zstandard

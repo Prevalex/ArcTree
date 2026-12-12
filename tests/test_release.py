@@ -1,0 +1,97 @@
+import io
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_release.py"
+validate_release = runpy.run_path(str(SCRIPT))["validate_release"]
+distribution_versions = runpy.run_path(str(SCRIPT))["distribution_versions"]
+
+
+class ReleaseVersionTests(unittest.TestCase):
+    def test_stable_and_prerelease_tags_must_match_every_distribution(self):
+        for version in ("0.1.0", "0.2.0rc1"):
+            with self.subTest(version=version):
+                self.assertEqual(version, validate_release(f"v{version}", [version, version]))
+        with self.assertRaises(ValueError):
+            validate_release("v0.1.0", ["0.1.0", "0.2.0"])
+
+    def test_untagged_dirty_and_development_builds_cannot_be_uploaded_as_releases(self):
+        for tag, version in (("0.1.0", "0.1.0"), ("v0.1.0", "0.1.1.dev0+g123"),
+                             ("v0.1.0.dev1", "0.1.0.dev1"), ("v0.1.0+g123", "0.1.0+g123")):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                validate_release(tag, [version, version])
+
+    def test_cli_checks_actual_wheel_and_sdist_metadata_before_allowing_a_release(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with zipfile.ZipFile(directory / "arctree.whl", "w") as wheel:
+                wheel.writestr("arctree.dist-info/METADATA", "Name: arctree\nVersion: 0.1.0\n")
+            with tarfile.open(directory / "arctree.tar.gz", "w:gz") as source:
+                data = b"Name: arctree\nVersion: 0.1.0\n"
+                member = tarfile.TarInfo("arctree/PKG-INFO")
+                member.size = len(data)
+                source.addfile(member, io.BytesIO(data))
+            for tag, expected in (("v0.1.0", 0), ("v0.2.0", 1)):
+                with self.subTest(tag=tag):
+                    result = subprocess.run([sys.executable, str(SCRIPT), tag, str(directory)],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+
+
+@unittest.skipUnless(os.environ.get("ARCTREE_TEST_BUILD") == "1", "Set ARCTREE_TEST_BUILD=1 for isolated tagged builds")
+class TaggedBuildTests(unittest.TestCase):
+    def test_tagged_sdist_and_wheel_keep_the_version_and_dirty_builds_fail_the_release_check(self):
+        repository = SCRIPT.parents[1]
+        with tempfile.TemporaryDirectory(prefix="arctree-tag-build-") as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            files = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=repository)
+            for relative in set(files.decode("utf-8").split("\0")) - {""}:
+                target = checkout / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(repository / relative, target)
+
+            def run(*arguments):
+                result = subprocess.run([str(item) for item in arguments], cwd=checkout, capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", timeout=240)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                return result
+
+            def commit():
+                run("git", "-c", "user.name=Packaging Check", "-c", "user.email=packaging@example.invalid",
+                    "commit", "--allow-empty", "-qm", "Packaging check")
+
+            run("git", "init", "-q")
+            run("git", "add", ".")
+            commit()
+            for version in ("0.1.0", "0.2.0rc1"):
+                if version != "0.1.0":
+                    commit()
+                run("git", "tag", f"v{version}")
+                output = root / version
+                run(sys.executable, "-m", "build", "--outdir", output)
+                self.assertEqual([version, version], distribution_versions(output))
+                self.assertEqual(version, validate_release(f"v{version}", distribution_versions(output)))
+
+            with (checkout / "README.md").open("a", encoding="utf-8") as readme:
+                readme.write("\nDirty build check\n")
+            output = root / "dirty"
+            run(sys.executable, "-m", "build", "--outdir", output)
+            versions = distribution_versions(output)
+            self.assertTrue(all(".dev" in version for version in versions), versions)
+            with self.assertRaises(ValueError):
+                validate_release("v0.2.0rc1", versions)
+
+
+if __name__ == "__main__":
+    unittest.main()
