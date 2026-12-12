@@ -9,11 +9,34 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_release.py"
 validate_release = runpy.run_path(str(SCRIPT))["validate_release"]
 distribution_versions = runpy.run_path(str(SCRIPT))["distribution_versions"]
+with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    validate_source_run = runpy.run_path(str(SCRIPT.with_name("resume_release.py")))["validate_source_run"]
+
+
+class ReleaseResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.run = {"event": "push", "head_branch": "v0.1.0", "head_sha": "abc",
+                    "path": ".github/workflows/publish.yml"}
+        self.jobs = [{"name": "checks / Build wheel from sdist", "conclusion": "success"},
+                     {"name": "checks / Tests", "conclusion": "success"},
+                     {"name": "Publish verified distributions to TestPyPI", "conclusion": "success"}]
+
+    def test_resume_accepts_only_the_original_verified_tag_run(self):
+        validate_source_run(self.run, self.jobs, "v0.1.0", "abc")
+        for field, value in (("event", "pull_request"), ("head_branch", "v0.2.0"), ("head_sha", "other")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_source_run({**self.run, field: value}, self.jobs, "v0.1.0", "abc")
+
+    def test_resume_rejects_failed_checks_and_missing_testpypi_publication(self):
+        for jobs in (self.jobs[:-1], [*self.jobs[:1], {"name": "checks / Tests", "conclusion": "failure"}, self.jobs[-1]]):
+            with self.subTest(jobs=jobs), self.assertRaises(ValueError):
+                validate_source_run(self.run, jobs, "v0.1.0", "abc")
 
 
 class ReleaseVersionTests(unittest.TestCase):
