@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import zipfile
 import zlib
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -236,6 +236,64 @@ class WorkflowTests(unittest.TestCase):
         repack.repack(self.source, self.target, input_password_file=self.old)
         self.assertEqual(b"old public passphrase\n", self.output_secret)
         self.assertEqual(self.original, self.source.read_bytes())
+
+    def test_cli_can_mix_file_and_literal_passwords_without_printing_them(self):
+        args = [str(self.source), str(self.target)]
+        self.assertEqual(0, repack.main([*args, "--input-password", self.old.read_text(),
+                                         "--password-file", str(self.new)]))
+        self.assertEqual(archives.read_password_file(self.new), self.output_secret)
+        self.assertEqual(0, repack.main([*args, "--overwrite", "--input-password-file", str(self.old),
+                                         "--password=-new value "]))
+        self.assertEqual(b"-new value \n", self.output_secret)
+        self.assertNotIn(self.old.read_text(), sys.stdout.getvalue())
+        self.assertNotIn("-new value", sys.stdout.getvalue())
+
+    def test_bare_password_options_prompt_in_source_then_result_order_before_locking(self):
+        def prompt(label):
+            self.assertFalse(list(self.root.glob("*.arcrepack.lock")))
+            return {"Source archive password: ": self.old.read_text(),
+                    "New result archive password: ": self.new.read_text()}[label]
+
+        with patch.object(sys, "stdin") as stdin, patch.object(repack.getpass, "getpass", side_effect=prompt) as read:
+            stdin.isatty.return_value = True
+            self.assertEqual(0, repack.main([str(self.source), str(self.target), "--password", "--input-password"]))
+            self.assertEqual(["Source archive password: ", "New result archive password: "],
+                             [call.args[0] for call in read.call_args_list])
+        self.assertEqual(archives.read_password_file(self.new), self.output_secret)
+
+    def test_conflicts_and_bad_passwords_do_not_prompt_echo_or_replace_the_result(self):
+        self.target.write_bytes(b"previous")
+        base = [str(self.source), str(self.target), "--overwrite"]
+        with patch.object(sys, "stdin", StringIO("private input")), patch.object(repack.getpass, "getpass") as read:
+            for options, code in (
+                (["--password", "--no-encryption"], 2),
+                (["--input-password", "--input-password-file", str(self.old)], 2),
+                (["--password", "private value", "--password-file", str(self.new)], 2),
+                (["--password", "private value", "--password"], 2),
+                (["--password", "private value", "private extra"], 2),
+                (["--password", "private"], 101),
+                (["--password="], 101),
+                (["--input-password"], 101),
+            ):
+                with self.subTest(options=options), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as ex:
+                    repack.main([*base, *options])
+                self.assertEqual(code, ex.exception.code)
+                self.assertNotIn("private", err.getvalue())
+            read.assert_not_called()
+        self.assertEqual(b"previous", self.target.read_bytes())
+
+    def test_hidden_prompt_never_falls_back_to_echo_and_interrupt_returns_130(self):
+        args = [str(self.source), str(self.target), "--input-password"]
+        with patch.object(sys, "stdin") as stdin, patch.object(repack.getpass, "getpass") as read:
+            stdin.isatty.return_value = True
+            read.side_effect = repack.getpass.GetPassWarning
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                repack.run_cli(args)
+            self.assertEqual(101, error.exception.code)
+            read.side_effect = KeyboardInterrupt
+            self.assertEqual(130, repack.run_cli(args))
+        self.assertFalse(self.target.exists())
+        self.assertFalse(list(self.root.glob("*.arcrepack.lock")))
 
     def test_new_password_rotates_and_only_explicit_no_encryption_removes_protection(self):
         for options, expected in (({"password_file": self.new}, b"new public passphrase\n"),

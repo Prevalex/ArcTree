@@ -289,19 +289,26 @@ def read_password_file(password_file: Path, *, excluded: Sequence[Path] = ()) ->
             raise ValueError
         password = data.decode("utf-8-sig")
         password = password[:-2] if password.endswith("\r\n") else password.removesuffix("\n").removesuffix("\r")
-        if (not 8 <= len(password) <= 127 or len(password.encode("utf-16-le")) // 2 > 127
-                or any(ord(char) < 32 or ord(char) == 127 for char in password)):
-            raise ValueError
-        if os.name == "nt" and not password.isascii():
-            import ctypes
-
-            # Redirected Unicode input differs between Windows archivers outside UTF-8 systems.
-            if ctypes.windll.kernel32.GetACP() != 65001 or ctypes.windll.kernel32.GetOEMCP() != 65001:
-                raise ArcTreeError("Non-ASCII passwords require UTF-8 Windows system code pages; use an ASCII passphrase",
-                                   ExitCode.INVALID_ARGUMENTS)
     except (OSError, UnicodeError, ValueError):
         raise ArcTreeError("Cannot read password file: use UTF-8 with one passphrase of 8 to 127 characters, "
                            "without control characters", ExitCode.INVALID_ARGUMENTS) from None
+    return encode_password(password)
+
+
+def encode_password(password: str) -> bytes:
+    """Validate the exact passphrase and encode one line for the archiver's stdin."""
+    if (not 8 <= len(password) <= 127
+            or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in password)
+            or len(password.encode("utf-16-le")) // 2 > 127):
+        raise ArcTreeError("Use a passphrase of 8 to 127 characters without control characters",
+                           ExitCode.INVALID_ARGUMENTS)
+    if os.name == "nt" and not password.isascii():
+        import ctypes
+
+        # Redirected Unicode input differs between Windows archivers outside UTF-8 systems.
+        if ctypes.windll.kernel32.GetACP() != 65001 or ctypes.windll.kernel32.GetOEMCP() != 65001:
+            raise ArcTreeError("Non-ASCII passwords require UTF-8 Windows system code pages; use an ASCII passphrase",
+                               ExitCode.INVALID_ARGUMENTS)
     return (password + "\n").encode("utf-8")
 
 

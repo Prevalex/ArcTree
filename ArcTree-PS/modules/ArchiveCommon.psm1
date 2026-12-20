@@ -149,13 +149,8 @@ function Read-ArchivePassword([string]$Path, [string[]]$ExcludedRoots = @()) {
         } finally { $file.Dispose() }
         if ($length -gt 4096) { throw 'Length' }
         $secret = $utf8.GetString($bytes, 0, $length) -creplace '^\uFEFF','' -creplace '(?:\r\n|\n|\r)\z',''
-        $characters = ($secret -creplace '[\uD800-\uDBFF][\uDC00-\uDFFF]','x').Length
-        if ($characters -lt 8 -or $secret.Length -gt 127 -or $secret -cmatch '[\x00-\x1f\x7f]') { throw 'Password format' }
     } catch {
         Stop-ArchiveOperation 'Cannot read password file: use UTF-8 with one passphrase of 8 to 127 characters, without control characters'
-    }
-    if ($secret -cmatch '[^\x00-\x7f]' -and ![ArcTree.ArchiveIO]::SupportsUtf8Input) {
-        Stop-ArchiveOperation 'Non-ASCII passwords require UTF-8 Windows system code pages; use an ASCII passphrase'
     }
     foreach ($root in $ExcludedRoots) {
         $relative = [Path]::GetRelativePath($root, $absolute)
@@ -163,7 +158,18 @@ function Read-ArchivePassword([string]$Path, [string[]]$ExcludedRoots = @()) {
             Stop-ArchiveOperation 'The password file must be outside every source and the archive destination'
         }
     }
-    return ,$utf8.GetBytes("$secret`n")
+    return ConvertTo-ArchivePassword $secret
+}
+
+function ConvertTo-ArchivePassword([string]$Secret) {
+    $characters = $Secret -creplace '[\uD800-\uDBFF][\uDC00-\uDFFF]','x'
+    if ($characters.Length -lt 8 -or $Secret.Length -gt 127 -or $characters -cmatch '[\x00-\x1f\x7f\uD800-\uDFFF]') {
+        Stop-ArchiveOperation 'Use a passphrase of 8 to 127 characters without control characters'
+    }
+    if ($Secret -cmatch '[^\x00-\x7f]' -and ![ArcTree.ArchiveIO]::SupportsUtf8Input) {
+        Stop-ArchiveOperation 'Non-ASCII passwords require UTF-8 Windows system code pages; use an ASCII passphrase'
+    }
+    return ,$utf8.GetBytes("$Secret`n")
 }
 
 function Get-EncryptedProfile($Profile, [switch]$Fips) {
@@ -319,5 +325,5 @@ function Get-ArchiveVolumes([string]$Nominal, [switch]$Repack, $Index) {
 }
 
 Export-ModuleMember -Function Stop-ArchiveOperation, Resolve-ArchivePath, Get-ArchiveProfiles, Get-ArchiveFamily,
-    Assert-ArchiveOptions, Read-ArchivePassword, Get-EncryptedProfile, Resolve-ArchiveExecutable,
+    Assert-ArchiveOptions, Read-ArchivePassword, ConvertTo-ArchivePassword, Get-EncryptedProfile, Resolve-ArchiveExecutable,
     Get-WindowsCommandLength, Invoke-ArchiveProcess, Assert-ArchiveIntegrity, Get-ArchiveVolumes, Import-ArchiveHelper

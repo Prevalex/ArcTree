@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import os
 import re
@@ -9,12 +10,14 @@ import shutil
 import signal
 import stat
 import tempfile
+import warnings
 import zipfile
 import zlib
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 import sys
 
 from . import archive_common as archives
@@ -202,10 +205,10 @@ class Reader:
         if not opened and password is not None:
             entries, opened = self.listing(archive, password)
         if not opened:
-            fail("Cannot read archive: supply --input-password-file and check the format and all volumes")
+            fail("Cannot read archive: check --input-password or --input-password-file, format and all volumes")
         encrypted = encrypted_headers or any(entry.encrypted for entry in entries)
         if encrypted and password is None:
-            fail("Encrypted input requires --input-password-file")
+            fail("Encrypted input requires --input-password or --input-password-file")
         validate_entries(entries)
         if raw_zip_entries is not None and validate_entries(raw_zip_entries) != validate_entries(entries):
             fail("SecureZIP changed input paths or sizes; refusing a lossy conversion")
@@ -397,12 +400,33 @@ def publish(staged: Path, target: Path, rollback: Path, *, overwrite: bool) -> l
     return published
 
 
+def resolve_password(path: Path | None, value: str | Literal[True] | None, label: str) -> bytes | None:
+    """True requests a hidden prompt. Never fall back to echoed or piped input."""
+    if path is not None:
+        if value is not None:
+            fail("Choose only one password source for each archive")
+        return archives.read_password_file(path)
+    if value is None:
+        return None
+    if value is True:
+        if not sys.stdin or not sys.stdin.isatty():
+            fail("Hidden password input requires an interactive terminal. Use a password file instead")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                value = getpass.getpass(f"{label} password: ")
+        except (EOFError, OSError, getpass.GetPassWarning):
+            fail("Cannot read a hidden password. Use a password file instead")
+    return archives.encode_password(value)
+
+
 def repack(source: Path, target: Path, *, config: Path = archives.DEFAULT_CONFIG_PATH,
            input_password_file: Path | None = None, password_file: Path | None = None,
+           input_password: str | Literal[True] | None = None, password: str | Literal[True] | None = None,
            no_encryption: bool = False, overwrite: bool = False, fips: bool = False) -> list[Path]:
     """Stage input volumes, verify bytes and tree, then publish without backup state."""
-    if no_encryption and (password_file or fips):
-        fail("--no-encryption cannot be combined with --password-file or --fips")
+    if no_encryption and (password_file or password is not None or fips):
+        fail("--no-encryption cannot be combined with --password, --password-file or --fips")
     source = nominal_archive(source.absolute())
     target = target.absolute()
     if source.suffix.lower() not in (".zip", ".rar", ".7z") or target.suffix.lower() not in (".zip", ".rar", ".7z"):
@@ -432,8 +456,8 @@ def repack(source: Path, target: Path, *, config: Path = archives.DEFAULT_CONFIG
     for secret in (input_password_file, password_file):
         if secret and any(secret.resolve(strict=True) == p.resolve() for p in (*source_files, *old)):
             fail("A password file cannot be an input or result archive volume")
-    input_password = archives.read_password_file(input_password_file) if input_password_file else None
-    output_password = archives.read_password_file(password_file) if password_file else None
+    input_secret = resolve_password(input_password_file, input_password, "Source archive")
+    output_password = resolve_password(password_file, password, "New result archive")
     lock = target.parent / ("." + target.name + ".arcrepack.lock")
     lock.open("x", encoding="ascii").close()
     try:
@@ -447,16 +471,16 @@ def repack(source: Path, target: Path, *, config: Path = archives.DEFAULT_CONFIG
             if before != [(p.stat().st_size, p.stat().st_mtime_ns) for p in source_files]:
                 fail("Source volumes changed while copying")
             source_copy = first_volume(incoming / source.name, family_files(incoming / source.name))
-            entries, encrypted = source_reader.inspect(source_copy, input_password)
+            entries, encrypted = source_reader.inspect(source_copy, input_secret)
             if output_password is None and encrypted and not no_encryption:
-                output_password = input_password
+                output_password = input_secret
             encryption = None
             if output_password is not None:
                 profile, encryption = archives.encrypt_profile(profile, output_password, fips=fips)
             elif fips:
                 fail("--fips requires encrypted SecureZIP output")
             print("Extracting and checking input", flush=True)
-            expected = extract(source_reader, source_copy, entries, input_password, data)
+            expected = extract(source_reader, source_copy, entries, input_secret, data)
             staged = outgoing / target.name
             print("Creating and verifying result", flush=True)
             pack(profile, executable, data, staged, encryption)
@@ -480,9 +504,14 @@ def create_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("source", type=Path)
     parser.add_argument("result", type=Path)
     parser.add_argument("--config", type=Path, default=archives.DEFAULT_CONFIG_PATH, help="shared ArcTree JSON configuration")
-    parser.add_argument("--input-password-file", type=Path, help="UTF-8 passphrase for the source")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--input-password-file", type=Path, help="UTF-8 passphrase for the source")
+    source.add_argument("--input-password", nargs="?", const=True, action="append", metavar="TEXT",
+                        help="source password (omit TEXT to prompt after paths, explicit text is visible in argv)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--password-file", type=Path, help="UTF-8 passphrase for the result")
+    group.add_argument("--password", nargs="?", const=True, action="append", metavar="TEXT",
+                       help="new password (omit TEXT to prompt after paths, explicit text is visible in argv)")
     group.add_argument("--no-encryption", action="store_true", help="explicitly remove input encryption")
     parser.add_argument("--fips", action="store_true", help="enable SecureZIP FIPS mode for encrypted output")
     parser.add_argument("--overwrite", action="store_true", help="replace an existing result after verification")
@@ -496,9 +525,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if update is not None:
         return update
     parser = create_argument_parser()
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    # argparse normally echoes stray tokens, which could be part of a password.
+    if extra:
+        parser.error("unexpected arguments (use --password=TEXT for a leading dash)")
+    if len(args.input_password or []) > 1 or len(args.password or []) > 1:
+        parser.error("specify each password only once")
     try:
         paths = repack(args.source, args.result, config=args.config, input_password_file=args.input_password_file,
+                       input_password=args.input_password[0] if args.input_password else None,
+                       password=args.password[0] if args.password else None,
                        password_file=args.password_file, no_encryption=args.no_encryption, overwrite=args.overwrite, fips=args.fips)
         print(f"Published {len(paths)} archive file(s): {args.result}")
         return 0

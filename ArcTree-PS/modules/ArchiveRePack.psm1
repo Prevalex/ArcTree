@@ -211,15 +211,32 @@ function Publish-ArchiveVolumes($Staged, $Target, $Transaction, [switch]$Overwri
     return $published
 }
 
+function Resolve-RepackPassword($Path, $Value, [string]$Label) {
+    if ($Path) {
+        if ($null -ne $Value) { Stop-ArchiveOperation 'Choose only one password source for each archive' }
+        return Read-ArchivePassword $Path
+    }
+    if ($null -eq $Value) { return }
+    if ($Value -is [bool]) {
+        if ([Console]::IsInputRedirected) {
+            Stop-ArchiveOperation 'Hidden password input requires an interactive terminal. Use a password file instead'
+        }
+        try { $Value = Read-Host -Prompt "$Label password" -MaskInput }
+        catch { Stop-ArchiveOperation 'Cannot read a hidden password. Use a password file instead' }
+    }
+    return ConvertTo-ArchivePassword $Value
+}
+
 # Stage a complete family, verify tree and content with independent reads, then publish.
 # No backup state or source directories participate in this transaction.
 function Invoke-ArcRePack(
     [string]$Source, [string]$Result, [string]$Config,
     [string]$InputPasswordFile, [string]$PasswordFile,
-    [switch]$NoEncryption, [switch]$Overwrite, [switch]$Fips
+    [switch]$NoEncryption, [switch]$Overwrite, [switch]$Fips,
+    $InputPassword, $Password
 ) {
-    if ($NoEncryption -and ($PasswordFile -or $Fips)) {
-        Stop-ArchiveOperation '--no-encryption cannot be combined with --password-file or --fips'
+    if ($NoEncryption -and ($PasswordFile -or $null -ne $Password -or $Fips)) {
+        Stop-ArchiveOperation '--no-encryption cannot be combined with --password, --password-file or --fips'
     }
     $Source = Get-NominalArchive (Resolve-ArchivePath $Source)
     $target = Resolve-ArchivePath $Result
@@ -245,8 +262,8 @@ function Invoke-ArcRePack(
     $executable = Resolve-ArchiveExecutable $profile.executable
     $reader = Get-RepackReader $sourceFamily $profiles
     $verifier = Get-RepackReader $family $profiles
-    $inputSecret = if ($InputPasswordFile) { Read-ArchivePassword $InputPasswordFile }
-    $outputSecret = if ($PasswordFile) { Read-ArchivePassword $PasswordFile }
+    $inputSecret = Resolve-RepackPassword $InputPasswordFile $InputPassword 'Source archive'
+    $outputSecret = Resolve-RepackPassword $PasswordFile $Password 'New result archive'
     $lockPath = [Path]::Combine($parent, '.' + [Path]::GetFileName($target) + '.arcrepack.lock')
     $lock = [File]::Open($lockPath, 'CreateNew', 'Write', 'None')
     try {

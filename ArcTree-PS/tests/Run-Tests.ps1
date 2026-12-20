@@ -43,6 +43,10 @@ $module = Import-Module (Join-Path $PSScriptRoot '../modules/ArchiveRePack.psm1'
         $pass = [Path]::Combine($root, 'test.pass')
         [File]::WriteAllText($pass, "`u{FEFF}test value 1`r`n")
         Assert-True ($utf8.GetString((Read-ArchivePassword $pass)) -ceq "test value 1`n") 'normalize a single UTF-8 password line'
+        Assert-True ($utf8.GetString((Resolve-RepackPassword $null ' direct value ' 'result')) -ceq " direct value `n") 'literal spaces are significant'
+        Assert-Rejected { Resolve-RepackPassword $pass 'second value' 'source' }
+        Assert-Rejected { Resolve-RepackPassword $null '' 'result' }
+        Assert-Rejected { Resolve-RepackPassword $null "test value 1`n" 'result' }
         Assert-Rejected { Read-ArchivePassword $pass @($root) }
         foreach ($bad in 'short', "two`nlines", ("x" * 128), ("y" * 4097)) {
             [File]::WriteAllText($pass, $bad)

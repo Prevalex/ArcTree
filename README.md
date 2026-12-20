@@ -230,11 +230,15 @@ arcrepack source.zip result.7z --config D:\Config\ArcTree-work.json
 
 ```text
 arcrepack source.zip result.7z
+arcrepack source.rar result.7z --input-password --password
 arcrepack source.rar result.7z --input-password-file D:\Secrets\old.pass --password-file D:\Secrets\new.pass
 ```
 
 Она использует общие настройки ArcTree, сохраняет исходный архив и проверяет
 новый перед публикацией. Состояние backup не читается и не изменяется.
+С версии 0.1.6 параметры `--input-password` и `--password` без значений
+запрашивают пароли скрыто. Явно переданный текст может остаться в истории
+команд и виден в аргументах процесса. Для автоматизации сохраняются файлы паролей.
 Для зашифрованного входа без нового пароля сохраняются шифрование и прежний
 пароль; снятие защиты требует `--no-encryption`. Существующий результат
 заменяется только с `--overwrite`.

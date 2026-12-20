@@ -2,18 +2,21 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $usage = @'
-usage: ArcRePack.ps1 [-h] [--config FILE] [--input-password-file FILE]
-                     [--password-file FILE | --no-encryption] [--fips] [--overwrite]
-                     source result
+usage: ArcRePack.ps1 source result [-h] [--config FILE] [--fips] [--overwrite]
+                     [--input-password-file FILE | --input-password [TEXT]]
+                     [--password-file FILE | --password [TEXT] | --no-encryption]
        ArcRePack.ps1 --version | --check-update | --update
 
 Repack one ZIP, RAR or 7z volume family without changing the source or backup state.
+Put password options after paths. Explicit text is visible in process arguments.
   --version                    show local version, implementation and installation method
   --check-update               check GitHub Releases for this Windows PowerShell edition
   --update                     install a newer version of this edition
   --config FILE                shared ArcTree JSON configuration
   --input-password-file FILE   UTF-8 passphrase for the source
+  --input-password [TEXT]      source password (omit TEXT to prompt)
   --password-file FILE         encrypt the result with a new passphrase
+  --password [TEXT]            new password (omit TEXT to prompt)
   --no-encryption              explicitly remove input encryption
   --fips                       enable SecureZIP FIPS mode for encrypted ZIP output
   --overwrite                  replace an existing result after verification
@@ -39,6 +42,7 @@ if ($args.Count -eq 1 -and $args[0] -cin '--check-update','--update') {
 $paths = @()
 $options = @{}
 $files = @{ '--config' = 'Config'; '--input-password-file' = 'InputPasswordFile'; '--password-file' = 'PasswordFile' }
+$passwords = @{ '--input-password' = 'InputPassword'; '--password' = 'Password' }
 $flags = @{ '--no-encryption' = 'NoEncryption'; '--fips' = 'Fips'; '--overwrite' = 'Overwrite' }
 $literal = $false
 for ($i = 0; $i -lt $args.Count; $i++) {
@@ -48,6 +52,18 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     if ($token -cin '-h','--help') { [Console]::WriteLine($usage); exit 0 }
     if ($token -cin $flags.Keys) { $options[$flags[$token]] = $true; continue }
     $key, $value = $token -csplit '=', 2
+    if ($key -cin $passwords.Keys) {
+        $name = $passwords[$key]
+        if ($options.ContainsKey($name)) { Stop-Usage "specify $key only once" }
+        if ($null -eq $value) {
+            $value = $true
+            if ($i + 1 -lt $args.Count -and !([string]$args[$i + 1]).StartsWith('-')) {
+                $value = [string]$args[++$i]
+            }
+        }
+        $options[$name] = $value
+        continue
+    }
     if ($key -cnotin $files.Keys) { Stop-Usage 'unknown option' }
     if ($null -eq $value) {
         $i++
@@ -58,8 +74,13 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     $options[$files[$key]] = $value
 }
 if ($paths.Count -ne 2) { Stop-Usage 'expected source and result' }
-if ($options['PasswordFile'] -and $options['NoEncryption']) {
-    Stop-Usage '--no-encryption cannot be combined with --password-file'
+foreach ($name in $passwords.Values) {
+    if ($options.ContainsKey($name) -and $options.ContainsKey($name + 'File')) {
+        Stop-Usage 'choose only one password source for each archive'
+    }
+}
+if (($options['PasswordFile'] -or $options.ContainsKey('Password')) -and $options['NoEncryption']) {
+    Stop-Usage '--no-encryption cannot be combined with --password or --password-file'
 }
 
 $code = 130

@@ -20,7 +20,7 @@ from arctree import archive_common, repack
 def run_cli(*args, cwd=None):
     return subprocess.run(
         ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", PS_ROOT / "ArcRePack.ps1", *args],
-        cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+        cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
     )
 
 
@@ -65,6 +65,17 @@ class PowerShellRepackTests(reference.NativeRepackTests):
         else:
             self.convert(parts[-1], target, input_password_file=self.old, fips=True)
             self.assert_content(target, self.old)
+
+    def test_literal_passwords_rotate_and_hidden_input_refuses_a_pipe(self):
+        source, target = self.root / "source.zip", self.root / "result.zip"
+        self.convert(self.seed, source, password=self.old.read_text())
+        self.convert(source, target, input_password=self.old.read_text(), password=self.new.read_text())
+        self.assert_content(target, self.new)
+        original = target.read_bytes()
+        result = run_cli(source, target, "--overwrite", "--input-password", "--password", cwd=self.root)
+        self.assertEqual(101, result.returncode, result.stderr)
+        self.assertIn("interactive terminal", result.stderr)
+        self.assertEqual(original, target.read_bytes())
 
     def test_lock_hardlinks_and_missing_password_cannot_overwrite_a_volume(self):
         target = self.root / "result.zip"
@@ -112,6 +123,15 @@ class CompatibilityTests(unittest.TestCase):
         for args in ([], ["a.zip", "b.rar", "--no-encryption", "--password-file", "new.pass"]):
             self.assertEqual(2, run_cli(*args).returncode)
         self.assertEqual(101, run_cli("a.zip", "b.7z.001").returncode)
+
+    def test_password_conflicts_fail_without_echoing_or_prompting(self):
+        for options in (["--password", "private value", "--no-encryption"],
+                        ["--input-password", "--input-password-file", "old.pass"],
+                        ["--password=private value", "--password-file", "new.pass"],
+                        ["--password", "private value", "--password"]):
+            result = run_cli("a.zip", "b.rar", *options)
+            self.assertEqual(2, result.returncode)
+            self.assertNotIn("private value", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

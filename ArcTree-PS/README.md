@@ -72,6 +72,7 @@ pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 archive cleanup E:\Backup --unfin
 ```powershell
 pwsh -NoProfile -File .\ArcTree-PS\ArcRePack.ps1 -h
 pwsh -NoProfile -File .\ArcTree-PS\ArcRePack.ps1 source.zip result.7z
+pwsh -NoProfile -File .\ArcTree-PS\ArcRePack.ps1 source.7z result.rar --input-password --password
 pwsh -NoProfile -File .\ArcTree-PS\ArcRePack.ps1 source.7z.001 result.rar --input-password-file old.pass --password-file new.pass
 pwsh -NoProfile -File .\ArcTree-PS\ArcRePack.ps1 source.rar result.zip --input-password-file old.pass --no-encryption
 ```
@@ -130,7 +131,9 @@ pwsh -NoProfile -File .\ArcTree-PS\Build.ps1
 
 - Передавайте номинальное имя результата. Для стандартного профиля 7z первый
   том имеет суффикс `.7z.001`.
-- Зашифрованный вход требует `--input-password-file`. Без нового пароля
+- Зашифрованный вход требует `--input-password-file` или `--input-password`.
+  Параметры `--input-password` и `--password` без значений запрашивают
+  скрытый ввод. Явный текст виден в аргументах процесса. Без нового пароля
   защита сохраняется. Снять её можно только явно через `--no-encryption`.
 - Исходные тома остаются на месте. Для замены всего старого комплекта добавьте
   `--overwrite`. Результат публикуется после проверки архиватором, сравнения

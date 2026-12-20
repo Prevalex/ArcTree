@@ -171,7 +171,7 @@ function Read-ArchiveManifest($Reader, [string]$Archive, [byte[]]$Password) {
             $stream.Position = 0
             $code = Invoke-ArchiveProcess $Reader.Executable $options $parent $Password $stream
         }
-        if ($code) { Stop-ArchiveOperation 'Cannot read archive: check --input-password-file, format and all volumes' }
+        if ($code) { Stop-ArchiveOperation 'Cannot read archive: check --input-password or --input-password-file, format and all volumes' }
         if ($stream.Length -gt 64MB) { Stop-ArchiveOperation 'Archive listing exceeds 64 MiB' }
         $bytes = [byte[]]::new($stream.Length)
         $stream.Position = 0
@@ -181,7 +181,7 @@ function Read-ArchiveManifest($Reader, [string]$Archive, [byte[]]$Password) {
     } finally { $stream.Dispose() }
     $entries = @(ConvertFrom-ArchiveListing $text $Reader.Family)
     foreach ($entry in $entries) { if ($entry.Encrypted) { $encrypted = $true; break } }
-    if ($encrypted -and !$Password) { Stop-ArchiveOperation 'Encrypted input requires --input-password-file' }
+    if ($encrypted -and !$Password) { Stop-ArchiveOperation 'Encrypted input requires --input-password or --input-password-file' }
     $tree = Get-ArchiveTree $entries
     if ($null -ne $rawTree) { Assert-SameArchiveTree $rawTree $tree }
     return @{ Entries = $entries; Tree = $tree; Encrypted = $encrypted }
