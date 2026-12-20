@@ -6,5 +6,6 @@ recursive-include .github/workflows *.yml
 recursive-include scripts *.py
 exclude ArcTree.lst !E.tst.zip
 prune ArcTree-PS
-exclude Install-ArcTree.ps1 Update-ArcTree.ps1
+include Update-ArcTree.ps1
+exclude Install-ArcTree.ps1
 prune scripts/windows

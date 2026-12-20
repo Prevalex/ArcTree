@@ -41,17 +41,18 @@ arcrepack-ps -h
 
 ### Обновление из GitHub Releases
 
-Для установленных версий, включая `arctree` 0.1.0 в pipx, выполните из корня
-репозитория или распакованного комплекта 0.1.2 и новее
+В Windows после установки через pipx с версии 0.1.3 или из Windows ZIP
+с версии 0.1.2 команды доступны в PowerShell из любого каталога.
 
 ```powershell
-.\Update-ArcTree.ps1 -CheckOnly
-.\Update-ArcTree.ps1
+Update-ArcTree.ps1 -CheckOnly
+Update-ArcTree.ps1
 ```
 
 Скрипт сверит версии с последним стабильным выпуском и проверит SHA-256
 ZIP до распаковки. Для обновления только команд без суффикса из pipx
-добавьте `-Edition Pipx`.
+добавьте `-Edition Pipx`. Для [первого обновления старых версий](https://github.com/Prevalex/ArcTree/blob/main/docs/windows.md#обновление-из-github-releases)
+используйте скрипт из распакованного ZIP.
 
 ## Установка через pipx
 

@@ -36,6 +36,7 @@ Changelog = "https://github.com/Prevalex/ArcTree/releases"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+script-files = ["Update-ArcTree.ps1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

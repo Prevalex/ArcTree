@@ -1,7 +1,8 @@
 # Публикация на PyPI и в GitHub Releases
 
-Один дистрибутив `arctree` устанавливает `arctree`, `arcrepack` и
-`arctree-rename-slash`. Версия вычисляется `setuptools-scm` из Git-тега:
+Один дистрибутив `arctree` устанавливает `arctree`, `arcrepack`,
+`arctree-rename-slash` и скрипт Windows `Update-ArcTree.ps1`.
+Версия вычисляется `setuptools-scm` из Git-тега:
 `v0.1.0` → `0.1.0`, `v0.2.0rc1` → `0.2.0rc1`. В `pyproject.toml`
 нет статического номера; extra `tar-zst` остаётся необязательным.
 Лицензия — MIT, текст входит в wheel и sdist.

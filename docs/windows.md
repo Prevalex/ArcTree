@@ -49,17 +49,21 @@ arcrepack-py -h
 
 ## Обновление из GitHub Releases
 
-Для pipx 0.1.0 и установок из ZIP 0.1.1 один раз возьмите
-[`Update-ArcTree.ps1`](https://github.com/Prevalex/ArcTree/blob/main/Update-ArcTree.ps1)
-из доверенного комплекта 0.1.2 или новее. Скрипт можно хранить отдельно.
-При установке из нового ZIP он также попадает в `bin` и доступен по имени
-`Update-ArcTree.ps1` через PATH.
+В PowerShell из любого каталога вызовите команду по имени, без `.\`.
+Её устанавливает pipx с версии ArcTree 0.1.3 и установщик Windows с версии
+0.1.2. Каталог команд должен быть в PATH. Для pipx при необходимости
+выполните `pipx ensurepath` и перезапустите терминал.
 
 ```powershell
-.\Update-ArcTree.ps1 -CheckOnly
-.\Update-ArcTree.ps1
-.\Update-ArcTree.ps1 -Edition Pipx
+Update-ArcTree.ps1 -CheckOnly
+Update-ArcTree.ps1
+Update-ArcTree.ps1 -Edition Pipx
 ```
+
+Для первого обновления pipx 0.1.0–0.1.2 или Windows ZIP 0.1.1 выполните
+`.\Update-ArcTree.ps1` из распакованного актуального комплекта. При нескольких
+установках `Get-Command Update-ArcTree.ps1 -All` покажет все копии в порядке
+поиска. Каждая удаляется вместе со своей установкой.
 
 Первая команда только показывает версии. Перед обновлением завершите задания.
 Без параметров обновляются все найденные установки. `-Edition Python` и

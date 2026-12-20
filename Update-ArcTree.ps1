@@ -3,9 +3,9 @@
 .SYNOPSIS
 Check or update installed ArcTree and ArcRePack editions from the latest stable Windows release.
 .EXAMPLE
-.\Update-ArcTree.ps1 -CheckOnly
+Update-ArcTree.ps1 -CheckOnly
 .EXAMPLE
-.\Update-ArcTree.ps1 -Edition Pipx
+Update-ArcTree.ps1 -Edition Pipx
 #>
 [CmdletBinding()]
 param(

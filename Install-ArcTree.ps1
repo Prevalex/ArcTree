@@ -54,6 +54,8 @@ function Install-PythonApp($App, $Previous, $State) {
     $State.Version = [IO.Path]::GetFileName($info[0]) -replace '^arctree-|\.dist-info$', ''
     # pip's generic launchers use the global interpreter without our private target.
     foreach ($command in $commands) { [IO.File]::Delete("$App\bin\$command.exe") }
+    # Both Windows editions expose the bundle's updater from the outer bin.
+    [IO.File]::Delete("$App\bin\Update-ArcTree.ps1")
     [IO.File]::Copy("$PSScriptRoot\scripts\windows\entry.py", "$App\entry.py")
 }
 

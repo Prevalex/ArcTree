@@ -50,8 +50,8 @@ class WindowsInstallation(unittest.TestCase):
             dict(tag_name="v" + version, draft=False, prerelease=False, assets=assets)))
         return archive
 
-    def update(self, options="", expected=0):
-        return self.invoke("pwsh", "-NoProfile", "-Command", r"""
+    def update(self, options="", expected=0, bin_dir=None):
+        script = r"""
             $ErrorActionPreference = 'Stop'
             function Invoke-RestMethod { Get-Content release.json -Raw | ConvertFrom-Json }
             function Invoke-WebRequest([string] $Uri, [string] $OutFile) {
@@ -59,7 +59,13 @@ class WindowsInstallation(unittest.TestCase):
                 Add-Content downloads.txt $name
                 Copy-Item -LiteralPath $name -Destination $OutFile
             }
-            & .\setup\Update-ArcTree.ps1 -Root .\Programs """ + options, expected=expected)
+            if ((Get-Command Update-ArcTree.ps1).Source -ne "$env:TEST_BIN\Update-ArcTree.ps1") {
+                throw 'Unexpected updater on PATH'
+            }
+            Update-ArcTree.ps1 -Root .\Programs """ + options
+        path = str((bin_dir or self.source).resolve())
+        with patch.dict(os.environ, TEST_BIN=path, PATH=path + os.pathsep + os.environ["PATH"]):
+            return self.invoke("pwsh", "-NoProfile", "-Command", script, expected=expected)
 
     def test_check_and_newer_versions_skip_download_and_corruption_stops_before_install(self):
         folder = self.root / "PowerShell"
@@ -92,9 +98,12 @@ class WindowsInstallation(unittest.TestCase):
         with patch.dict(os.environ, PIPX_HOME=str(self.cwd / "pipx"), PIPX_BIN_DIR=str(self.cwd / "bin"),
                         PIPX_MAN_DIR=str(self.cwd / "man"), PIPX_DEFAULT_BACKEND="pip"):
             self.invoke("pipx", "install", "--python", sys.executable, "arctree[tar-zst]==0.1.0")
-            self.assertIn(f"Pipx updated to {version}[tar-zst]", self.update("-Edition All"))
+            windows_bin = self.root / "PowerShell" / "bin"
+            self.assertIn(f"Pipx updated to {version}[tar-zst]", self.update("-Edition All", bin_dir=windows_bin))
             self.assertIn("zstandard", self.invoke("pipx", "runpip", "arctree", "show", "zstandard"))
-            self.assertEqual(3, self.update("-Edition All").count("up to date"))
+            for check in ("-CheckOnly", ""):
+                result = self.update(f"-Edition All {check}", bin_dir=self.cwd / "bin")
+                self.assertEqual(3, result.count("up to date"))
             self.assertEqual(2, len((self.cwd / "downloads.txt").read_text().splitlines()))
 
     def test_path_edits_preserve_existing_entries_and_raw_variables(self):

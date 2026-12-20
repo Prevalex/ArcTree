@@ -34,6 +34,9 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual("arctree", metadata["Name"])
             self.assertEqual("MIT", metadata["License-Expression"])
             self.assertTrue(any(name.endswith(".dist-info/licenses/LICENSE") for name in names))
+            updater, = (name for name in names if name.endswith(".data/scripts/Update-ArcTree.ps1"))
+            self.assertEqual(wheel.read(updater).decode().splitlines(),
+                             (Path(__file__).resolve().parents[1] / "Update-ArcTree.ps1").read_text(encoding="utf-8").splitlines())
             self.assertFalse(any(name.endswith("ArcTree.json") for name in names))
             self.assertFalse(any(name.startswith(("tests/", "docs/")) or name.endswith(".exe") for name in names))
         with tarfile.open(self.sdist) as source:
@@ -46,7 +49,7 @@ class DistributionTests(unittest.TestCase):
             self.assertNotIn("ArcTree.lst", names)
             self.assertNotIn("!E.tst.zip", names)
             self.assertNotIn("Install-ArcTree.ps1", names)
-            self.assertNotIn("Update-ArcTree.ps1", names)
+            self.assertIn("Update-ArcTree.ps1", names)
             self.assertFalse(any(name.startswith(("scripts/windows/", "ArcTree-PS/")) for name in names))
 
     def test_pipx_installs_each_distribution_with_all_commands_and_optional_tar_writer(self):
@@ -116,6 +119,10 @@ class DistributionTests(unittest.TestCase):
                     "archive = tarfile.open(fileobj=io.BytesIO(data)); "
                     "assert archive.extractfile('Source/data.bin').read() == b'pipx tar.zst workflow\\x00'",
                     destination / "Source.tar.zst")
+                updater = root / "bin" / "Update-ArcTree.ps1"
+                self.assertTrue(updater.is_file())
+                pipx("uninstall", "arctree")
+                self.assertFalse(os.path.lexists(updater))
 
 
 if __name__ == "__main__":
