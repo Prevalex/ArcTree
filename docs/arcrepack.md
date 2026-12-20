@@ -1,53 +1,54 @@
-# Перепаковка ArcRePack
+# ArcRePack user guide
 
-`arctree.repack` не импортирует и не запускает workflow ArcTree; корневой
-`ArcRePack.py` остаётся совместимой обёрткой. Его вход — один комплект
-томов; результат — новый архив с тем же деревом обычных файлов и пустых
-каталогов. В Windows поддерживаются все девять сочетаний ZIP, RAR и 7z,
-в том числе перепаковка в прежний формат. В WSL/Linux поддерживаются RAR и 7z.
-Префикс папки источника не добавляется.
+[Quick start](../README.md) · [ArcTree](arctree.md) · [Windows](windows.md) · [PowerShell](../ArcTree-PS/README.md)
 
-## Подготовка
+ArcRePack converts one ZIP, RAR or 7z archive and all its volumes to a new
+archive. It preserves regular file contents, relative paths and empty
+directories without adding an enclosing directory. Windows supports all nine
+source/result pairs, including same-format password changes. WSL/Linux
+supports RAR and 7z. The Python module `arctree.repack` runs independently
+of the backup workflow. It never reads or changes incremental state.
 
-Python 3.12+, в Windows — 3.12.10+ или 3.13+: для закрытых временных каталогов
-нужна поддержка Windows ACL при создании каталога с режимом `0700`.
-Дополнительных Python-пакетов нет.
+## Requirements
 
-После [установки через pipx](../README.md#установка-через-pipx) можно вызывать
-`arcrepack source.zip result.7z` из любого каталога. Для запуска из исходников
-замените `arcrepack` на `python ArcRePack.py`; параметры совпадают.
-Команда `arcrepack --version` показывает локальную версию, реализацию и способ установки.
-В Windows команды `arcrepack --check-update` и `arcrepack --update`
-[проверяют и обновляют](windows.md#обновление-из-github-releases) ArcRePack и ArcTree вместе.
+Use Python 3.12+ with no additional Python packages. On Windows use
+3.12.10+ in the 3.12 series, or 3.13+, for private work directories created
+with mode `0700`. Alternatively use the standalone PowerShell 7.6 edition.
 
-| Формат | Чтение и проверка содержимого | Создание |
+After [pipx installation](arctree.md#install-with-pipx), run `arcrepack`
+from any directory. For source runs use `python ArcRePack.py`.
+For the PowerShell installation use `arcrepack-ps`. The options match.
+
+`--version` identifies the running copy. On Windows, `arcrepack --check-update`
+and `arcrepack --update` [check and update](windows.md#update-from-github-releases)
+ArcRePack and ArcTree together for that installation.
+
+| Format | Read and verify | Create |
 | --- | --- | --- |
-| ZIP (Windows) | PkZipC; для зашифрованных имён нужен SecureZIP | PkZipC / SecureZIP |
-| RAR | 7z / 7zz | Rar |
-| 7z | 7z / 7zz | 7z / 7zz |
+| ZIP on Windows | PkZipC, with SecureZIP for encrypted names | PkZipC / SecureZIP |
+| RAR | 7z or 7zz | Rar |
+| 7z | 7z or 7zz | 7z or 7zz |
 
-Для всех сочетаний в Windows установите все три программы; в WSL/Linux для
-RAR/7z нужны нативные `rar` и `7z`/`7zz`. Нужные исполняемые файлы
-определяются общими профилями `zip`, `rar`, `7z` из `ArcTree.json` в корне
-репозитория при editable-установке либо из `--config FILE`; при отсутствии JSON действуют те же
-встроенные настройки, что у ArcTree. Ключи сжатия и размер тома не дублируются.
-Требуются нативные профили с соответствующим расширением и
-`recursive_arguments` для точного списка файлов. `file_mask`, исключения и
-инкрементальное состояние ArcTree здесь не применяются: переносится весь архив.
-Пользовательские профили должны сохранять все выбранные файлы и их пути;
-потеря или переименование обнаруживаются при проверке результата.
+Put all three native tools on PATH for every Windows combination.
+On WSL/Linux use native `rar` and `7z` or `7zz`.
+ArcRePack uses the shared `zip`, `rar` and `7z` profiles, including compression
+and volume size. Editable Python installs read the repository's `ArcTree.json`.
+Choose another JSON with `--config FILE`. Missing JSON selects the built-in
+profiles. Use native profiles with the corresponding extension and
+`recursive_arguments` for an exact file list. ArcRePack copies the whole
+archive regardless of `file_mask` or ArcTree exclusions. Verification detects
+custom profiles that drop or rename selected files.
 
-ZIP SecureZIP с зашифрованным центральным каталогом всегда читается через
-PkZipC: 7-Zip 25.01 такой архив не открывает. Обход через снятие защиты или
-подмену ZIP другим форматом не выполняется. Сценарий внешних команд проверен
-на Windows; в WSL2 также проверены RAR/7z. ZIP/SecureZIP в WSL/Linux проектом
-не поддерживается. При наличии собственной Linux-версии и лицензии пользователь
-сам корректирует JSON и проверяет её совместимость, включая формат вывода
-списка файлов; подробности — в [правилах для WSL/Linux](../README.md#пути-и-имена-в-linuxmacos).
+SecureZIP archives with encrypted central directories require PkZipC.
+7-Zip 25.01 could not read them. ArcRePack never silently removes protection
+or substitutes a different format. Testing covers Windows and native RAR/7z
+on WSL2. Linux SecureZIP is unsupported. Licensed users must configure
+and test their own executable, options and listing format.
+See [Linux and WSL paths](arctree.md#linux-macos-and-wsl-paths).
 
-## Команды
+## Commands
 
-Папка результата должна существовать. Расширение результата выбирает формат:
+Create the destination directory first. The result extension selects the format.
 
 ```text
 arcrepack -h
@@ -61,17 +62,16 @@ arcrepack source.rar encrypted.zip --input-password-file D:\Secrets\old.pass --f
 arcrepack source.zip result.7z --overwrite
 ```
 
-## Пароли
+## Passwords
 
-С версии 0.1.6 в обеих реализациях для каждого архива можно выбрать один
-из трёх способов ввода. В Windows для PowerShell замените `arcrepack` на
-`arcrepack-ps`. Параметры без значений ставьте после обоих путей.
+Since 0.1.6 you can choose one input method independently for each archive.
+Place bare password options after both paths.
 
-| Ввод | Исходный архив | Новый архив |
+| Method | Source archive | New archive |
 | --- | --- | --- |
-| Скрытый запрос в терминале | `--input-password` | `--password` |
-| Текст в команде | `--input-password "Old example"` | `--password "New example"` |
-| Файл UTF-8 | `--input-password-file old.pass` | `--password-file new.pass` |
+| Hidden terminal prompt | `--input-password` | `--password` |
+| Literal text | `--input-password "Old example"` | `--password "New example"` |
+| UTF-8 file | `--input-password-file old.pass` | `--password-file new.pass` |
 
 ```text
 arcrepack source.rar result.7z --input-password --password
@@ -79,99 +79,101 @@ arcrepack source.rar result.7z --input-password "Old example" --password "New ex
 arcrepack-ps source.zip result.7z --input-password-file old.pass --password
 ```
 
-При двух запросах первым вводится пароль источника. Для скрытого ввода
-нужен терминал. При перенаправленном stdin используйте файлы паролей.
-Пустое значение `--password=` недопустимо. Если пароль начинается с дефиса,
-используйте форму `--password=-example1` или `--input-password=-example2`.
+If both passwords are requested, enter the source password first.
+A hidden prompt requires a terminal. Use files with redirected stdin.
+Empty `--password=` is invalid. For a leading dash use `--password=-example1`
+or `--input-password=-example2`.
 
-**Явный пароль виден в аргументах процесса и может сохраниться в истории
-команд.** Оболочка также может изменить специальные символы. Для ручного
-запуска предпочтителен скрытый ввод. Пароль результата не открывает вход.
+**Explicit passwords are visible in process arguments and may appear in
+shell history.** Shells can also expand special characters. Prefer prompts
+for interactive work. The result password is never used to open the input.
 
-| Вход | Параметры результата | Результат |
+| Input | Result option | Output |
 | --- | --- | --- |
-| Обычный | Без параметров | Без шифрования |
-| Обычный или зашифрованный | `--password-file` или `--password` | Новый пароль и шифрование имён |
-| Зашифрованный | Без нового пароля | Прежний пароль и шифрование имён |
-| Зашифрованный | `--no-encryption` | Явное снятие шифрования |
+| Plain | None | Plain |
+| Plain or encrypted | `--password-file` or `--password` | New password, including encrypted names |
+| Encrypted | No new password | Existing password, including encrypted names |
+| Encrypted | `--no-encryption` | Explicitly decrypted |
 
-Зашифрованный вход требует `--input-password-file` или `--input-password`, включая снятие
-защиты. Для смешанного архива с открытыми и зашифрованными файлами весь
-результат шифруется. `--fips` допустим только для зашифрованного ZIP и может
-использовать унаследованный пароль; отказ SecureZIP останавливает операцию.
-`--no-encryption` несовместим с новым паролем и `--fips`.
+Encrypted input always needs `--input-password` or `--input-password-file`,
+including when removing encryption. Mixed plain and encrypted entries
+produce an entirely encrypted result unless you explicitly remove protection.
+`--fips` requires encrypted ZIP output and accepts an inherited password.
+A SecureZIP refusal stops the operation. `--no-encryption` conflicts with
+a new password and with `--fips`.
 
-Формат пароля, кодировки и нативные алгоритмы совпадают с
-[шифрованием ArcTree](../README.md#шифрование). Файлы паролей читаются до
-записи данных и не могут совпадать с томами входа или существующего результата.
-ArcRePack передаёт пароль дочернему архиватору только через stdin. Утилита
-не записывает пароль в JSON, журнал или временный файл. Вывод архиваторов
-не выводится в консоль; остаются этапы операции и путь опубликованного результата.
+The [ArcTree encryption rules](arctree.md#encryption) cover length, encoding
+and native algorithms. Password files are read before writing and cannot
+be input or existing output volumes. ArcRePack passes passwords to child
+archivers only via stdin, without recording them in configuration, logs
+or temporary files. It suppresses native diagnostics and displays progress
+and the published path.
 
-## Тома и безопасный повторный запуск
+## Volumes and safe retries
 
-Поддерживаются `.7z.001`, `.part1.rar` / `.part01.rar`, старые `.rar` + `.r00`
-и ZIP `.z01` + `.zip`. Все части должны лежать рядом; можно передать номинальное
-имя (`source.7z`), даже когда существует только `source.7z.001`, или имя тома.
-Вход нормализуется к началу комплекта. У ZIP точка входа — завершающий `.zip`.
-Смешанные схемы имён, дубли номеров и пропуски отклоняются; отсутствие последнего
-тома дополнительно обнаруживает чтение данных. Новые тома определяются общим
-`volume_size_bytes`; при стандартном профиле даже небольшой 7z называется `.7z.001`.
-Для результата всегда задавайте номинальное имя `result.7z`, `result.rar` или
-`result.zip`, без номера части.
+Keep every part together. Supported sets include `.7z.001`,
+`.part1.rar` or `.part01.rar`, legacy `.rar` plus `.r00`, and `.z01` plus
+`.zip`. Supply any volume or the nominal name, even `source.7z` when only
+`source.7z.001` exists. ArcRePack selects the correct starting volume.
+ZIP uses the final `.zip`. Mixed numbering schemes, duplicate numbers
+and gaps are rejected. Reading data also detects missing final volumes.
 
-Исходный комплект сохраняется. Он не может совпадать с результатом, в том числе
-через жёсткую ссылку. Без `--overwrite` запрещено заменять любой существующий
-том результата. С `--overwrite` после проверки заменяется весь прежний комплект,
-включая лишние старые тома. Параллельные запуски на одно имя блокирует
-`.result.ext.arcrepack.lock`.
+Always specify `result.7z`, `result.rar` or `result.zip` without a part
+number. The shared `volume_size_bytes` controls new volumes. Even small
+7z archives normally produce `.7z.001`.
 
-Работа выполняется во временном `.arcrepack-*` внутри папки результата: туда
-копируются входные тома, распаковываются данные и записывается новый архив.
-Для каталога запрашиваются закрытые права. На NTFS под WSL (`/mnt/c`, `/mnt/d`)
-действуют наследуемые Windows ACL: `0700` не гарантирует закрытость от других
-Windows-пользователей, включая доступ к распакованным открытым данным.
-Это ожидаемое поведение файловой системы; права задаются папкой назначения
-и настройками DrvFS, утилита их не переопределяет.
-Архиватор отдаёт каждый файл через stdout; пути создаёт Python после проверки
-списка. Проверяются размер и CRC распаковки, полная нативная проверка нового
-архива, совпадение дерева, размеров, шифрования и SHA-256 каждого файла при
-повторном чтении результата. Только затем публикуются тома. Нужна файловая
-система с жёсткими ссылками для публикации без перезаписи при гонке имён.
+The original set stays intact. Source and result cannot overlap, including
+through hard links. Existing output volumes block publication unless you
+pass `--overwrite`, which replaces the entire previous set after verification,
+including surplus volumes. `.result.ext.arcrepack.lock` prevents concurrent
+writers to the same name.
 
-Ошибка и Ctrl+C сохраняют исходник и восстанавливают прежние тома результата;
-временные открытые данные удаляются. При ошибке самого отката утилита сообщает
-путь сохранённого `rollback` и оставляет рабочий каталог для ручного восстановления.
-Многотомная публикация не является одной атомарной операцией: при отключении
-питания или принудительном завершении проверьте `.arcrepack-*/rollback`, верните
-старый комплект и удалите остатки работы. Файл блокировки после такого прерывания
-удаляйте только убедившись, что предыдущий процесс завершён. Затем повторите
-ту же команду; настройки и состояние backup для восстановления не нужны.
+### Verification and recovery
 
-## Границы переноса
+1. ArcRePack requests a private `.arcrepack-*` directory under the output
+   directory, copies the input volumes there and validates the listing.
+   Under WSL on NTFS (`/mnt/c`, `/mnt/d`), inherited Windows ACLs can expose
+   decrypted files to other users despite `0700`. Choose suitable destination
+   permissions and DrvFS settings.
+2. The archiver streams individual files via stdout. ArcRePack builds paths
+   from the validated list and checks extracted sizes and CRCs.
+3. It writes and natively tests the new archive, reads it back and compares
+   the tree, sizes, encryption and SHA-256 of each file.
+4. It publishes only a verified set. The filesystem must support hard links
+   to avoid overwriting a file that appears during publication.
 
-- Сохраняются байты обычных файлов, относительные пути и пустые каталоги.
-  Архив без единой записи отклоняется; архив только с пустыми каталогами допустим.
-- Ссылки, специальные файлы и NTFS-потоки не переносятся. Отклоняются абсолютные
-  пути, `..`, ADS, дубли, коллизии файлов и каталогов, управляющие символы,
-  неоднозначные списки и имена, непереносимые через нативные селекторы и Windows:
-  `*?<>:"|`, зарезервированные устройства, конечные точки/пробелы, начальные
-  `-` и `@`. Начальное `./` удаляется, разделители приводятся к текущей ОС.
-  Имена открытого ZIP-каталога дополнительно проверяются до нормализации SecureZIP;
-  для зашифрованного каталога используются имена его нативного списка.
-- Исходные времена, права, владельцы, ACL, комментарии, подписи, сведения
-  восстановления и специфичные поля формата не сохраняются. Метаданные новых
-  записей определяет профиль архиватора для временных файлов. Это перенос
-  содержимого, а не точная копия всех свойств архива.
-- Парсеры проверены с 7-Zip 25.01, Linux 7-Zip 26.06 и Windows SecureZIP
-  Command Line 14. Неизвестный
-  формат вывода или немаскированный/неожиданный запрос пароля вызывает отказ.
-  Предел списка — 64 MiB. Каждый файл отдельно читается при распаковке и
-  проверке: solid-архивы с множеством файлов могут обрабатываться медленно.
-  Нужен запас диска для копии входа, распакованного дерева, нового архива,
-  прежнего результата и промежуточного потока самого большого файла.
+Errors and Ctrl+C preserve the input, restore previous output volumes and
+remove temporary plaintext. If rollback itself fails, ArcRePack reports the
+retained `rollback` path and leaves the workspace for manual recovery.
 
-## Проверка
+Publishing multiple volumes cannot be atomic as a set. After power loss or
+forced termination, inspect `.arcrepack-*/rollback`, restore the previous
+set and remove leftover work files. Remove the lock only after confirming
+the previous process has stopped. Retry the same command. Recovery requires
+no backup state or backup settings.
+
+## What transfers
+
+- Regular file bytes, relative paths and empty directories transfer. An archive
+  containing only empty directories is valid. One with no entries is rejected.
+- Links, special files and NTFS streams are unsupported. ArcRePack rejects
+  absolute paths, `..`, ADS, duplicates, file/directory collisions, control
+  characters, ambiguous listings and names unsafe for native selectors or
+  Windows. These include `*?<>:"|`, reserved devices, trailing dots or spaces
+  and leading `-` or `@`. A leading `./` is stripped and separators are normalized.
+  Plain ZIP names are checked before SecureZIP normalization. Encrypted
+  directories use the native listing.
+- Original timestamps, permissions, ownership, ACLs, comments, signatures,
+  recovery data and format-specific fields do not transfer. New metadata
+  comes from the archiver profile and temporary files.
+- Listing parsers were tested with 7-Zip 25.01, Linux 7-Zip 26.06 and Windows
+  SecureZIP Command Line 14. Unknown listings and unexpected or unmasked
+  password prompts stop processing. Listings are limited to 64 MiB.
+- Solid archives with many files can be slow because extraction and verification
+  read files individually. Allow space for copied input, extracted files, new
+  output, previous output and an intermediate stream for the largest file.
+
+## Tests
 
 ```text
 python -m pip install -e .
@@ -179,9 +181,9 @@ python -m unittest discover -s tests -p test_arcrepack.py -v
 python -m unittest discover -s tests -v
 ```
 
-Без нативных программ выполняются проверки политики, имён, потоков и отката.
-В Windows с Rar, 7z и PkZipC в PATH также выполняются реальные преобразования
-всех девяти пар с томами по 64 KiB, обычным и зашифрованным входом, кириллицей,
-пустыми файлами и каталогами, сменой пароля и явным снятием защиты.
-В Linux при наличии `rar` и `7z`/`7zz` отдельно проверяется создание
-зашифрованного многотомного RAR и восстановление данных без SecureZIP.
+Without native programs, tests cover policy, names, streams and rollback.
+With Rar, 7z and PkZipC on Windows they exercise all nine pairs with 64 KiB
+volumes, plain and encrypted input, Cyrillic names, empty files and directories,
+password rotation and explicit decryption. On Linux with `rar` and `7z` or
+`7zz`, a separate test creates encrypted split RAR archives and restores data
+and empty directories without SecureZIP.

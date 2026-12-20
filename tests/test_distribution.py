@@ -43,7 +43,8 @@ class DistributionTests(unittest.TestCase):
             names = {name.partition("/")[2] for name in source.getnames()}
             self.assertTrue({"LICENSE", "README.md", "pyproject.toml", "requirements-tar-zst.txt",
                              "ArcTree.py", "ArcRePack.py", "src/arctree/backup.py",
-                             "src/arctree/repack.py", "docs/publishing.md",
+                             "src/arctree/repack.py", "docs/publishing.md", "docs/arctree.md",
+                             "docs/arcrepack.md", "docs/windows.md",
                              ".github/workflows/ci.yml", ".github/workflows/publish.yml",
                              "scripts/check_release.py"}.issubset(names))
             self.assertNotIn("ArcTree.lst", names)

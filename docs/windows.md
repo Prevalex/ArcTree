@@ -1,40 +1,49 @@
-# ArcTree и ArcRePack в Windows
+# ArcTree and ArcRePack on Windows
 
-Установка для текущего пользователя без прав администратора. Скачайте
-`ArcTree-<версия>-Windows.zip` в разделе Assets [последнего выпуска](https://github.com/Prevalex/ArcTree/releases/latest).
-Сверьте `Get-FileHash .\ArcTree-0.1.2-Windows.zip` с SHA-256 в описании выпуска,
-подставив нужную версию. Распакуйте ZIP в отдельную папку или используйте рабочую копию Git. Запустите
-PowerShell из этой папки. Для выполнения скриптов и локальной сборки нужны
-разрешение на запуск кода и штатный компилятор .NET Framework 4.x.
+Install for your own account without administrator privileges. Python and
+PowerShell editions can coexist with each other and with a pipx installation.
 
-| Версия | Что установить заранее | Команды |
-|---|---|---|
-| Python | Python 3.12.10+ с pip | `arctree-py`, `arcrepack-py`, `arctree-rename-slash-py` |
-| PowerShell | PowerShell 7.6 с `pwsh.exe` в PATH и доступным `Add-Type` | `arctree-ps`, `arcrepack-ps`, `arctree-rename-slash-ps` |
+| Edition | Prerequisites | Commands |
+| --- | --- | --- |
+| Python | Python 3.12.10+ with pip | `arctree-py`, `arcrepack-py`, `arctree-rename-slash-py` |
+| PowerShell | PowerShell 7.6 with `pwsh.exe` on PATH and `Add-Type` enabled | `arctree-ps`, `arcrepack-ps`, `arctree-rename-slash-ps` |
 
-Сам установщик работает и в Windows PowerShell 5.1. Для одной версии достаточно
-её зависимостей. Для RAR, 7z и ZIP отдельно добавьте в `PATH` соответствующие
-`Rar.exe`, `7z.exe` и `PkZipC.exe`. Для чтения RAR при перепаковке нужен 7z.
+The installer also runs under Windows PowerShell 5.1. Only the selected
+editions need their respective runtimes. The installer needs permission to
+run scripts and the standard .NET Framework 4.x compiler to build launchers.
 
-## Установка
+Install the archivers you use separately. Put `Rar.exe`, `7z.exe` or
+`PkZipC.exe` on PATH for RAR, 7z or ZIP respectively. ArcRePack also uses
+7-Zip to read RAR. SecureZIP is required for encrypted ZIP names.
+
+## Install
+
+1. Download `ArcTree-<version>-Windows.zip` from **Assets** in the
+   [latest release](https://github.com/Prevalex/ArcTree/releases/latest).
+   The automatic GitHub source ZIP lacks both a wheel and Git version history.
+2. Run `Get-FileHash .\ArcTree-0.1.7-Windows.zip -Algorithm SHA256` with the
+   actual filename. Compare the hash with the release notes before extracting.
+3. Extract into a separate directory. Open PowerShell there and run
 
 ```powershell
 .\Install-ArcTree.ps1 Install
 .\Install-ArcTree.ps1 Status
 ```
 
-По умолчанию устанавливаются обе версии. Для выбора одной добавьте к команде
-`-Edition PowerShell` или `-Edition Python`. При необходимости укажите
-`-PythonExe 'C:\Python314\python.exe'`. Для записи `tar.zst` в Python добавьте
-`-TarZst` при установке или обновлении. pip загрузит zstandard. В PowerShell
-для этого нужна `libzstd.dll` в PATH или в `%ProgramFiles%\Git\mingw64\bin`.
+The default installs both editions. If you already use pipx, you can add
+just PowerShell with `.\Install-ArcTree.ps1 Install -Edition PowerShell`.
+Use `-Edition Python` for Python only. To select an interpreter add
+`-PythonExe 'C:\Python314\python.exe'`.
 
-Из Git pip собирает пакет локально, для получения инструментов сборки нужен
-доступ к индексу пакетов. Установочный ZIP уже содержит wheel. Обычный
-GitHub Source code ZIP не содержит ни wheel, ни истории Git для определения версии.
+For Python TAR + Zstandard, add `-TarZst` during installation or update.
+pip downloads `zstandard`. PowerShell uses `libzstd.dll` from PATH or
+`%ProgramFiles%\Git\mingw64\bin`. The installer ZIP includes the Python wheel.
+If you run from a Git checkout, pip builds locally and needs package index
+access for the build tools.
 
-Команды действуют сразу в вызвавшей скрипт сессии PowerShell. Для других окон
-перезапустите терминал. Вызовы из любого каталога сохраняют текущую папку.
+Commands work immediately in the PowerShell session that ran the installer.
+Reopen other terminals to refresh PATH. You can run commands from any
+directory. Relative paths use your current directory.
 
 ```powershell
 arctree-ps backup -h
@@ -43,53 +52,51 @@ arcrepack-ps -h
 arcrepack-py -h
 ```
 
-Архивы, состояние и свой JSON храните отдельно от программы. Обе версии используют
-встроенные профили или явный `--config FILE`. pipx и команды без суффикса
-управляются отдельно.
+Store archives, state and custom JSON outside the application directory.
+Installed editions use built-in profiles or an explicit `--config FILE`.
+The unsuffixed pipx commands are managed separately.
 
-## Локальная версия
+## Identify the running copy
 
-С версии 0.1.5 параметр `--version` выводит сведения только о запущенной
-копии. Его указывают отдельно, без путей и других параметров. В cmd.exe
-и PowerShell вывод для трёх установок одной версии выглядит так.
+Since 0.1.5, `--version` works offline as a standalone option in both
+cmd.exe and PowerShell. Here are examples for three installations.
 
 ~~~text
 > arctree --version
-ArcTree 0.1.5 (Python, pipx)
+ArcTree 0.1.7 (Python, pipx)
 > arcrepack-py --version
-ArcRePack 0.1.5 (Python, Windows ZIP)
+ArcRePack 0.1.7 (Python, Windows ZIP)
 > arctree-ps --version
-ArcTree 0.1.5 (PowerShell, Windows ZIP)
+ArcTree 0.1.7 (PowerShell, Windows ZIP)
 ~~~
 
-При запуске скрипта PowerShell прямо из распакованного ZIP выводится
-`portable`. При запуске из исходников обе реализации показывают
-`source` и описание Git, включая `-dirty` при локальных изменениях. Если
-версию определить невозможно, выводится `unknown`.
+PowerShell scripts run directly from the extracted ZIP identify themselves
+as `portable`. Both implementations report `source` for checkout runs,
+including a Git description with `-dirty` for local edits. If the version
+cannot be determined, the value is `unknown`.
 
-## Обновление из GitHub Releases
+## Update from GitHub Releases
 
-С версии 0.1.4 в обычной командной строке Windows и PowerShell работают
-два отдельных параметра. Перед обновлением завершите задания архивации.
+Finish all archive jobs before updating. From version 0.1.4, use one of the
+following standalone commands without paths or other options.
 
-| Установка | Проверить наличие обновлений | Обновить обе программы |
-|---|---|---|
+| Installation | Check for an update | Update both tools |
+| --- | --- | --- |
 | pipx | `arctree --check-update` | `arctree --update` |
-| Python из ZIP | `arctree-py --check-update` | `arctree-py --update` |
-| PowerShell из ZIP | `arctree-ps --check-update` | `arctree-ps --update` |
+| Python from the ZIP | `arctree-py --check-update` | `arctree-py --update` |
+| PowerShell from the ZIP | `arctree-ps --check-update` | `arctree-ps --update` |
 
-В любой строке можно заменить `arctree` на `arcrepack`, сохранив суффикс.
-Команда проверяет только свою установку. При `--check-update` ZIP не скачивается.
-Оба параметра передаются без путей и других опций. Команда ждёт завершения
-обновления и возвращает его код выхода. Для вызова скрипта обновления Python
-использует штатный Windows PowerShell.
+You can substitute `arcrepack` for `arctree`, keeping the suffix.
+Each command targets its own installation. Checking does not download
+the ZIP. The command waits for the updater and returns its exit code.
+The Python edition calls the updater via Windows PowerShell.
 
-### Все установки и переход со старых версий
+### Update all installations or upgrade older versions
 
-В PowerShell из любого каталога вызовите команду по имени, без `.\`.
-Её устанавливает pipx с версии ArcTree 0.1.3 и установщик Windows с версии
-0.1.2. Каталог команд должен быть в PATH. Для pipx при необходимости
-выполните `pipx ensurepath` и перезапустите терминал.
+In PowerShell run the installed updater by name, without `.\`.
+The pipx package includes it from 0.1.3 and the Windows installer from
+0.1.2. Make sure the command directory is on PATH. For pipx you may
+need `pipx ensurepath` and a new terminal.
 
 ```powershell
 Update-ArcTree.ps1 -CheckOnly
@@ -97,34 +104,35 @@ Update-ArcTree.ps1
 Update-ArcTree.ps1 -Edition Pipx
 ```
 
-Для первого обновления pipx 0.1.0–0.1.2 или Windows ZIP 0.1.1 выполните
-`.\Update-ArcTree.ps1` из распакованного актуального комплекта. При нескольких
-установках `Get-Command Update-ArcTree.ps1 -All` покажет все копии в порядке
-поиска. Каждая удаляется вместе со своей установкой.
+The first command only reports versions. The second updates every eligible
+installation. The third restricts the update to pipx.
+`-Edition Python` and `-Edition PowerShell` select individual ZIP installations.
+`-Edition Both` selects both ZIP installations and excludes pipx.
+Use `-Root D:\Tools\ArcTree` for a custom directory. When you specify
+`-Root`, include pipx explicitly with `-Edition All` or `-Edition Pipx`.
 
-Первая команда только показывает версии.
-Без параметров обновляются все найденные установки. `-Edition Python` и
-`-Edition PowerShell` выбирают конкретную версию Windows, `Both` — обе без pipx.
-Для другого каталога укажите `-Root D:\Tools\ArcTree`. При явном `-Root`
-pipx включается только с `-Edition All` или `-Edition Pipx`.
+For a first update from pipx 0.1.0–0.1.2 or ZIP 0.1.1, extract the current
+installer and run `.\Update-ArcTree.ps1` there. With multiple installations,
+`Get-Command Update-ArcTree.ps1 -All` lists copies in search order.
+Removing an installation also removes its updater.
 
-Скрипт проверяет последний стабильный выпуск, пропускает актуальные и более
-новые версии, скачивает один ZIP и файл `.sha256`. Перед распаковкой он сверяет
-оба файла с хешами GitHub и ZIP с контрольной суммой из файла. Источник доверия
-для всех трёх проверок — один репозиторий. Сборки разработки и неопознанные
-версии обновляйте вручную.
+The updater checks the latest stable release and skips matching or newer
+versions. It downloads one ZIP and its `.sha256` file, checks each against
+its GitHub digest and verifies the ZIP against the checksum file before
+extraction. All three checks rely on the same repository. Update development
+and unrecognized versions manually.
 
-Для pipx нужен `pipx.exe` в PATH и стандартное окружение `arctree` с backend
-pip. Поддерживается и прежняя запись `arctree[tar-zst]==0.1.0`. Сохраняются
-extra и команды без суффиксов. Установки из Git, пользовательские пути и
-окружения с явным `pipx pin` пропускаются. Установщик Windows и pipx
-обновляются по очереди. При сбое pipx уже обновлённые версии Windows
-остаются на месте. После устранения причины повторите команду.
+For pipx, keep `pipx.exe` on PATH and use the standard `arctree` environment
+with the pip backend. Legacy `arctree[tar-zst]==0.1.0` is supported. The
+updater preserves the extra and unsuffixed commands. It skips Git installs,
+custom paths and explicitly pinned environments (`pipx pin`).
+ZIP installations update first. If pipx then fails, completed updates stay
+in place. Resolve the issue and rerun.
 
-## Обновление из локальной копии и удаление
+## Update from a local copy or uninstall
 
-Распакуйте новый установочный ZIP в новую папку или обновите рабочую копию
-Git. Выполните из неё нужную команду для версий Windows.
+Extract a new installer to a fresh directory or update the Git checkout.
+Run the applicable command there.
 
 ```powershell
 .\Install-ArcTree.ps1 Update
@@ -132,21 +140,22 @@ Git. Выполните из неё нужную команду для верс�
 .\Install-ArcTree.ps1 Uninstall
 ```
 
-`Update` обновляет только установленные версии из текущего комплекта,
-сохраняя выбранный интерпретатор Python и extra. Повторный `Install` также
-переустанавливает выбранные версии. Для удаления подходит любой совместимый
-комплект. Удаляются файлы выбранных версий и добавленные установщиком записи
-пользовательского PATH. При изменённых или посторонних файлах операция
-останавливается. Сохраните свои файлы отдельно и восстановите исходный состав.
+`Update` refreshes only installed Windows editions using the local bundle.
+It preserves the selected Python interpreter and extra. Repeating `Install`
+reinstalls the selected editions. Any compatible bundle can uninstall them.
 
-По умолчанию программы живут в `%LOCALAPPDATA%\Programs\ArcTree`.
-Для другого расположения передавайте один и тот же `-Root D:\Tools\ArcTree`
-во всех командах. Чтобы оставить PATH без изменений, каждый раз добавляйте
-`-NoPath` и запускайте, например, `D:\Tools\ArcTree\PowerShell\bin\arctree-ps.exe`.
+Uninstall removes the selected files and the user PATH entries added by the
+installer. The operation stops if it finds modified or unexpected files.
+Save personal files elsewhere and restore the original installation contents.
 
-## Сборка установочного ZIP из Git
+The default root is `%LOCALAPPDATA%\Programs\ArcTree`. Use the same
+`-Root D:\Tools\ArcTree` on every command for a custom path. To leave PATH
+untouched, consistently use `-NoPath` and run commands by their full paths,
+such as `D:\Tools\ArcTree\PowerShell\bin\arctree-ps.exe`.
 
-В окружении с Python и пакетом `build` выберите новое имя выходного файла.
+## Build the Windows ZIP from Git
+
+From a Git checkout with Python and `build` installed, choose a new output filename.
 
 ```powershell
 python scripts/windows/build_bundle.py dist/ArcTree-Windows.zip

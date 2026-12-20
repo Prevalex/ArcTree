@@ -81,11 +81,13 @@ def publish(tag: str, commit: str, assets: dict[Path, str]) -> None:
     release = find_release()
     if release is None:
         notes = (
-            f"**Windows** · `{bundle.name}` содержит ArcTree и ArcRePack для Python и PowerShell. "
-            "Распакуйте ZIP и выполните `.\\Install-ArcTree.ps1 Install`. "
-            "Для обновления из GitHub Releases, включая pipx 0.1.0, выполните "
-            "`.\\Update-ArcTree.ps1`.\n\n"
-            f"[Установка и удаление](https://github.com/{repo}/blob/{tag}/docs/windows.md) · "
+            f"**Windows** · `{bundle.name}` includes ArcTree and ArcRePack for Python and PowerShell. "
+            "Verify the SHA-256 below, extract the ZIP and run `.\\Install-ArcTree.ps1 Install` in PowerShell. "
+            "To update existing installations, including pipx 0.1.0, run `.\\Update-ArcTree.ps1` "
+            "from the extracted directory.\n\n"
+            f"[Windows setup and removal](https://github.com/{repo}/blob/{tag}/docs/windows.md) · "
+            f"[ArcTree](https://github.com/{repo}/blob/{tag}/docs/arctree.md) · "
+            f"[ArcRePack](https://github.com/{repo}/blob/{tag}/docs/arcrepack.md) · "
             f"[PyPI](https://pypi.org/project/arctree/{version}/)\n\n"
             f"SHA-256 — `{assets[bundle]}`\n\n{marker}"
         )
