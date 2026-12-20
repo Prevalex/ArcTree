@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -64,6 +65,18 @@ def publish(tag: str, commit: str, assets: dict[Path, str]) -> None:
             raise ValueError("Ambiguous GitHub release")
         return matches[0] if matches else None
 
+    def wait_for_release(*, after_upload=False):
+        # GitHub's list can lag a successful write. Retry only reads, never
+        # the creation or upload itself, and reject conflicting bytes at once.
+        for delay in (0, 1, 2, 4, 8, 16):
+            if delay:
+                time.sleep(delay)
+            current = find_release()
+            if current is not None:
+                if not after_upload or not missing_assets(current, assets, marker, prerelease):
+                    return current
+        raise RuntimeError(f"GitHub did not return the expected release or assets for {tag}")
+
     check_tag()
     release = find_release()
     if release is None:
@@ -78,13 +91,11 @@ def publish(tag: str, commit: str, assets: dict[Path, str]) -> None:
         gh("release", "create", tag, "--verify-tag", "--draft", "--generate-notes",
            "--title", f"ArcTree / ArcRePack {version}", "--notes", notes,
            *(["--prerelease"] if prerelease else []))
-        release = find_release()
+        release = wait_for_release()
     missing = missing_assets(release, assets, marker, prerelease)
     if missing:
         gh("release", "upload", tag, *map(str, missing))
-        release = find_release()
-        if missing_assets(release, assets, marker, prerelease):
-            raise ValueError("Incomplete upload")
+        release = wait_for_release(after_upload=True)
     if release["draft"]:
         check_tag()
         gh("api", f"repos/{repo}/releases/{release['id']}", "-X", "PATCH", "-F", "draft=false")

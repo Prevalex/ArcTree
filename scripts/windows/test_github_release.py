@@ -38,15 +38,18 @@ class WindowsReleaseTests(unittest.TestCase):
                 release.missing_assets(draft | change, assets, "marker", False)
 
     @patch.dict(os.environ, GITHUB_REPOSITORY="owner/ArcTree")
+    @patch.object(release.time, "sleep")
     @patch.object(release, "gh")
-    def test_prerelease_is_published_only_after_remote_hashes_match_and_tag_is_rechecked(self, gh):
+    def test_delayed_visibility_retries_only_reads_and_rechecks_tag_before_publication(self, gh, sleep):
         draft = dict(id=7, tag_name="v0.2.0rc1", body="<!-- ArcTree commit abc -->",
                      draft=True, prerelease=True, assets=[])
         uploaded = draft | dict(assets=[dict(name="setup.zip", state="uploaded", digest="sha256:abc")])
         assets = {Path("setup.zip"): "abc"}
         for commit in ("commit", "moved"):
             gh.reset_mock()
-            gh.side_effect = ["commit", "[[]]", "", json.dumps([[draft]]), "", json.dumps([[uploaded]]), commit, ""]
+            sleep.reset_mock()
+            stale = json.dumps([[draft]])
+            gh.side_effect = ["commit", "[[]]", "", "[[]]", stale, "", stale, json.dumps([[uploaded]]), commit, ""]
             if commit == "commit":
                 release.publish(draft["tag_name"], "commit", assets)
                 self.assertIn("--prerelease", gh.call_args_list[2].args)
@@ -55,6 +58,8 @@ class WindowsReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.publish(draft["tag_name"], "commit", assets)
                 self.assertNotIn("draft=false", gh.call_args.args)
+            self.assertEqual(2, sleep.call_count)
+            self.assertEqual(["create", "upload"], [c.args[1] for c in gh.call_args_list if c.args[0] == "release"])
 
 
 if __name__ == "__main__":
