@@ -230,12 +230,12 @@ try {
             Published = $false
             Launcher = $null
         }
-        if ($Action -eq 'Update' -and $env:ARCTREE_UPDATE_LAUNCHER_PID) {
-            $caller = Get-Process -Id ([int]$env:ARCTREE_UPDATE_LAUNCHER_PID) -ErrorAction SilentlyContinue
-            if ($caller -and $caller.Path -and [IO.Path]::GetDirectoryName($caller.Path) -eq $bin -and
-                $caller.Name -match '^(arctree|arcrepack)-(py|ps)$') {
-                $item.Launcher = [IO.Path]::GetFileName($caller.Path)
-            }
+        # The caller can have a short (8.3) path even when the install root is
+        # canonical. Accept only known basenames within the verified old bin.
+        $suffix = if ($name -eq 'Python') { 'py' } else { 'ps' }
+        if ($Action -eq 'Update' -and $env:ARCTREE_UPDATE_LAUNCHER_PID -match '^[1-9][0-9]*$' -and
+            $env:ARCTREE_UPDATE_LAUNCHER -in "arctree-$suffix","arcrepack-$suffix") {
+            $item.Launcher = "$env:ARCTREE_UPDATE_LAUNCHER.exe"
         }
         $items += $item
         if (!$remove) { New-Installation $item.New $name $previous $own }

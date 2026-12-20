@@ -51,7 +51,10 @@ internal static class Launcher
             Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; };
             var start = new ProcessStartInfo(host, args + ArgumentTail()) { UseShellExecute = false };
             if (arguments.Length == 1 && arguments[0] == "--update")
+            {
                 start.EnvironmentVariables["ARCTREE_UPDATE_LAUNCHER_PID"] = Process.GetCurrentProcess().Id.ToString();
+                start.EnvironmentVariables["ARCTREE_UPDATE_LAUNCHER"] = name;
+            }
             using (Process child = Process.Start(start))
             {
                 child.WaitForExit();
