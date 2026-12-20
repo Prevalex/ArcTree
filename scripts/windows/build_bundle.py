@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def build_bundle(output: Path, wheel: Path) -> None:
     """Package the exact tested wheel alongside PowerShell sources, without profiles or DLLs from the checkout."""
     files = [
-        "Install-ArcTree.ps1", "LICENSE", "docs/windows.md",
+        "Install-ArcTree.ps1", "Update-ArcTree.ps1", "LICENSE", "docs/windows.md",
         "scripts/windows/UserPath.ps1", "scripts/windows/Launcher.cs", "scripts/windows/entry.py",
         "ArcTree-PS/ArcTree.ps1", "ArcTree-PS/ArcRePack.ps1",
         "ArcTree-PS/RenameArchiveSlash.ps1", "ArcTree-PS/Build.ps1",

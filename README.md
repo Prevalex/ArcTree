@@ -39,6 +39,20 @@ arcrepack-ps -h
 Имена без суффиксов остаются за pipx или pip. Для одной версии добавьте
 `-Edition Python` либо `-Edition PowerShell`. [Требования, обновление и удаление в Windows](https://github.com/Prevalex/ArcTree/blob/main/docs/windows.md).
 
+### Обновление из GitHub Releases
+
+Для установленных версий, включая `arctree` 0.1.0 в pipx, выполните из корня
+репозитория или распакованного комплекта 0.1.2 и новее
+
+```powershell
+.\Update-ArcTree.ps1 -CheckOnly
+.\Update-ArcTree.ps1
+```
+
+Скрипт сверит версии с последним стабильным выпуском и проверит SHA-256
+ZIP до распаковки. Для обновления только команд без суффикса из pipx
+добавьте `-Edition Pipx`.
+
 ## Установка через pipx
 
 Основной способ установки — пакет `arctree` из PyPI в отдельном окружении

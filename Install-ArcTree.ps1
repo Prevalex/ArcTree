@@ -49,6 +49,9 @@ function Install-PythonApp($App, $Previous, $State) {
     if ($State.TarZst) { $project += '[tar-zst]' }
     Invoke-Checked $State.Runtime @('-I','-m','pip','--isolated','--disable-pip-version-check',
         'install','--no-compile','--target',$App,$project)
+    $info = [IO.Directory]::GetDirectories($App, 'arctree-*.dist-info')
+    if ($info.Length -ne 1) { throw 'Cannot identify installed Python version.' }
+    $State.Version = [IO.Path]::GetFileName($info[0]) -replace '^arctree-|\.dist-info$', ''
     # pip's generic launchers use the global interpreter without our private target.
     foreach ($command in $commands) { [IO.File]::Delete("$App\bin\$command.exe") }
     [IO.File]::Copy("$PSScriptRoot\scripts\windows\entry.py", "$App\entry.py")
@@ -56,6 +59,13 @@ function Install-PythonApp($App, $Previous, $State) {
 
 function Install-PowerShellApp($App, $State) {
     $State.Runtime = (Get-Command pwsh.exe -CommandType Application | Select-Object -First 1).Source
+    if ([IO.Directory]::Exists("$PSScriptRoot\wheel")) {
+        $wheels = [IO.Directory]::GetFiles("$PSScriptRoot\wheel", 'arctree-*.whl')
+        if ($wheels.Length -ne 1 -or [IO.Path]::GetFileName($wheels[0]) -notmatch '^arctree-([^-]+)-py3-none-any\.whl$') {
+            throw 'Cannot identify the Windows bundle version.'
+        }
+        $State.Version = $Matches[1]
+    }
     $source = "$PSScriptRoot\ArcTree-PS"
     foreach ($scriptName in 'ArcTree','ArcRePack','RenameArchiveSlash','Build') {
         [IO.File]::Copy("$source\$scriptName.ps1", "$App\$scriptName.ps1")
@@ -107,6 +117,7 @@ function New-Installation($Folder, $Name, $Previous, $OwnPath) {
     $state = [ordered]@{
         Format = 'ArcTree-Windows-1'
         Edition = $Name
+        Version = 'source'
         OwnPath = $OwnPath
         Runtime = ''
         TarZst = $false
@@ -122,6 +133,7 @@ function New-Installation($Folder, $Name, $Previous, $OwnPath) {
         Install-PowerShellApp $app $state
     }
     [IO.File]::Copy("$PSScriptRoot\LICENSE", "$Folder\LICENSE")
+    [IO.File]::Copy("$PSScriptRoot\Update-ArcTree.ps1", "$bin\Update-ArcTree.ps1")
     [IO.File]::WriteAllText("$Folder\runtime.txt", $state.Runtime)
     $launcher = "$bin\arctree-$suffix.exe"
     Invoke-Checked "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe" @(
@@ -172,7 +184,10 @@ try {
         $previous = Read-Installation $folder $name
         if ($Action -eq 'Status') {
             if (!$previous) { Write-Output "$name absent" }
-            else { Write-Output "$name installed in $bin (runtime $($previous.Runtime), managed PATH $($previous.OwnPath))" }
+            else {
+                $version = if ($previous.PSObject.Properties['Version']) { $previous.Version } else { 'legacy' }
+                Write-Output "$name installed in $bin (version $version, runtime $($previous.Runtime), managed PATH $($previous.OwnPath))"
+            }
             continue
         }
         if (!$previous -and $Action -ne 'Install') {

@@ -1,6 +1,9 @@
 """Exercise a trusted installer ZIP in temporary directories, without writing user PATH."""
 import ctypes
+import hashlib
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,6 +36,66 @@ class WindowsInstallation(unittest.TestCase):
     def manage(self, action, *args, expected=0):
         return self.invoke("pwsh", "-NoProfile", "-File", self.installer, action, "-Root", self.root,
                            "-NoPath", *args, expected=expected)
+
+    def mock_release(self, version):
+        name = f"ArcTree-{version}-Windows.zip"
+        archive = self.cwd / name
+        archive.write_bytes(BUNDLE.read_bytes())
+        checksum = self.cwd / (name + ".sha256")
+        checksum.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {name}\n")
+        assets = [{"name": path.name, "state": "uploaded",
+                   "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
+                  for path in (archive, checksum)]
+        (self.cwd / "release.json").write_text(json.dumps(
+            dict(tag_name="v" + version, draft=False, prerelease=False, assets=assets)))
+        return archive
+
+    def update(self, options="", expected=0):
+        return self.invoke("pwsh", "-NoProfile", "-Command", r"""
+            $ErrorActionPreference = 'Stop'
+            function Invoke-RestMethod { Get-Content release.json -Raw | ConvertFrom-Json }
+            function Invoke-WebRequest([string] $Uri, [string] $OutFile) {
+                $name = [IO.Path]::GetFileName($Uri)
+                Add-Content downloads.txt $name
+                Copy-Item -LiteralPath $name -Destination $OutFile
+            }
+            & .\setup\Update-ArcTree.ps1 -Root .\Programs """ + options, expected=expected)
+
+    def test_check_and_newer_versions_skip_download_and_corruption_stops_before_install(self):
+        folder = self.root / "PowerShell"
+        folder.mkdir(parents=True)
+        marker = folder / ".arctree-install.json"
+        marker.write_text(json.dumps(dict(Format="ArcTree-Windows-1", Edition="PowerShell", Version="0.1.9")))
+        self.mock_release("0.1.8")
+        self.assertIn("newer", self.update())
+        archive = self.mock_release("0.1.10")
+        self.assertIn("update available", self.update("-CheckOnly"))
+        self.assertFalse((self.cwd / "downloads.txt").exists())
+        archive.write_bytes(b"broken")
+        self.assertIn("SHA-256 mismatch", self.update(expected=1))
+        self.assertEqual("0.1.9", json.loads(marker.read_text())["Version"])
+
+    @unittest.skipUnless(os.environ.get("ARCTREE_TEST_PIPX_UPDATE") == "1", "Requires pipx and a stable release wheel")
+    def test_release_updates_zip_and_legacy_pipx_with_extra_then_skips_all_three(self):
+        wheel, = (self.source / "wheel").glob("arctree-*.whl")
+        version = wheel.name.split("-")[1]
+        if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.post\d+)?", version):
+            self.skipTest("Not a stable release")
+        self.mock_release(version)
+        self.manage("Install", "-PythonExe", sys.executable)
+        for name in ("Python", "PowerShell"):
+            path = self.root / name / ".arctree-install.json"
+            state = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(version, state["Version"])
+            state["Version"] = "0.1.0"
+            path.write_text(json.dumps(state))
+        with patch.dict(os.environ, PIPX_HOME=str(self.cwd / "pipx"), PIPX_BIN_DIR=str(self.cwd / "bin"),
+                        PIPX_MAN_DIR=str(self.cwd / "man"), PIPX_DEFAULT_BACKEND="pip"):
+            self.invoke("pipx", "install", "--python", sys.executable, "arctree[tar-zst]==0.1.0")
+            self.assertIn(f"Pipx updated to {version}[tar-zst]", self.update("-Edition All"))
+            self.assertIn("zstandard", self.invoke("pipx", "runpip", "arctree", "show", "zstandard"))
+            self.assertEqual(3, self.update("-Edition All").count("up to date"))
+            self.assertEqual(2, len((self.cwd / "downloads.txt").read_text().splitlines()))
 
     def test_path_edits_preserve_existing_entries_and_raw_variables(self):
         self.invoke("powershell.exe", "-NoProfile", "-Command", r"""
