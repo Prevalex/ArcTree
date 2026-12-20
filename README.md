@@ -39,6 +39,13 @@ arcrepack-ps -h
 Имена без суффиксов остаются за pipx или pip. Для одной версии добавьте
 `-Edition Python` либо `-Edition PowerShell`. [Требования, обновление и удаление в Windows](https://github.com/Prevalex/ArcTree/blob/main/docs/windows.md).
 
+### Локальная версия
+
+С версии 0.1.5 команды `arctree --version` и `arcrepack --version` показывают
+номер версии, реализацию и способ установки без доступа к сети.
+Например, `ArcTree 0.1.5 (Python, pipx)`. Для Windows ZIP используйте
+`arctree-py --version` или `arctree-ps --version`. Те же суффиксы работают для ArcRePack.
+
 ### Обновление из GitHub Releases
 
 С версии 0.1.4 в Windows используйте из любого каталога в cmd.exe или PowerShell

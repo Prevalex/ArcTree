@@ -20,11 +20,12 @@ class UpdateOptionTests(unittest.TestCase):
     def test_update_options_are_standalone_and_never_consume_archive_paths(self):
         with patch.object(updates, "updater_location") as locate, redirect_stderr(StringIO()):
             for tool in (backup, repack):
-                for args in (["--check-update", "--update"], ["--update", "source", "target"]):
+                for args in (["--check-update", "--update"], ["--update", "source", "target"],
+                             ["--version", "--update"], ["--version", "source", "target"]):
                     with self.subTest(tool=tool.__name__, args=args), self.assertRaises(SystemExit) as error:
                         tool.main(args)
                     self.assertEqual(2, error.exception.code)
-                for flag in ("--check-update", "--update"):
+                for flag in ("--version", "--check-update", "--update"):
                     self.assertIn(flag, tool.create_argument_parser().format_help())
             locate.assert_not_called()
 
@@ -76,6 +77,8 @@ class EditableInstallationTests(unittest.TestCase):
                 command = scripts / (name + ".exe" if os.name == "nt" else name)
                 return run(command, *arguments, expected=expected)
 
+            run(python, "-m", "pip", "install", "--disable-pip-version-check", repository)
+            self.assertRegex(cli("arctree", "--version").stdout.strip(), r"^ArcTree \S+ \(Python, pip\)$")
             installation = run(python, "-m", "pip", "install", "--disable-pip-version-check", "-v", "-e", repository)
             self.assertNotIn("Please be careful with folders in your working directory", installation.stdout + installation.stderr)
             (root / "arctree").mkdir()
@@ -88,6 +91,7 @@ class EditableInstallationTests(unittest.TestCase):
             self.assertEqual(repository / "src" / "arctree" / "repack.py", Path(installed["repack"]).resolve())
             self.assertEqual(repository / "ArcTree.json", Path(installed["config"]).resolve())
             self.assertFalse(installed["zstandard"])
+            self.assertRegex(cli("arcrepack", "--version").stdout.strip(), r"^ArcRePack \S+ \(Python, pip editable\)$")
             for name in ("arctree", "arcrepack", "arctree-rename-slash"):
                 with self.subTest(command=name):
                     self.assertIn("usage:", cli(name, "-h").stdout)
@@ -119,6 +123,16 @@ class EditableInstallationTests(unittest.TestCase):
 
 
 class SourceEntryPointTests(unittest.TestCase):
+    def test_version_identifies_source_without_an_installed_package_or_config(self):
+        repository = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "ArcTree.json").write_text("invalid")
+            for name in ("ArcTree", "ArcRePack"):
+                result = subprocess.run([sys.executable, "-S", str(repository / f"{name}.py"), "--version"],
+                                        cwd=directory, capture_output=True, text=True, timeout=20)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertRegex(result.stdout.strip(), rf"^{name} \S+ \(Python, source\)$")
+
     def test_source_launchers_work_without_installation_outside_the_checkout(self):
         repository = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:

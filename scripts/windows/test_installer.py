@@ -136,7 +136,15 @@ class WindowsInstallation(unittest.TestCase):
         with patch.dict(os.environ, PATH=path):
             (self.cwd / "ArcTree.json").write_text("invalid")
             (self.cwd / "arctree.py").write_text("raise RuntimeError('shadow import')")
-            for suffix in ("py", "ps"):
+            wheel, = (self.source / "wheel").glob("arctree-*.whl")
+            version = wheel.name.split("-")[1]
+            portable = self.source / "ArcTree-PS" / "ArcTree.ps1"
+            self.assertEqual(f"ArcTree {version} (PowerShell, portable)",
+                             self.invoke("pwsh", "-NoProfile", "-File", portable, "--version").strip())
+            for suffix, edition in (("py", "Python"), ("ps", "PowerShell")):
+                for tool in ("ArcTree", "ArcRePack"):
+                    result = self.invoke("cmd.exe", "/d", "/c", f"{tool.lower()}-{suffix}", "--version")
+                    self.assertEqual(f"{tool} {version} ({edition}, Windows ZIP)", result.strip())
                 for name in ("arctree", "arcrepack", "arctree-rename-slash"):
                     self.assertIn("usage", self.invoke(f"{name}-{suffix}", "-h").lower())
                 self.invoke(f"arcrepack-{suffix}", "--bad-option", expected=2)
@@ -194,6 +202,7 @@ class WindowsInstallation(unittest.TestCase):
                     result = self.invoke(*cmd, f"{tool}-{suffix}", "--check-update")
                     self.assertIn(f"Checked {edition}", result)
                     self.invoke(*cmd, f"{tool}-{suffix}", "--update", "--check-update", expected=2)
+                    self.invoke(*cmd, f"{tool}-{suffix}", "--version", "--update", expected=2)
                 self.assertEqual(stamp, marker.stat().st_mtime_ns)
                 self.invoke(*cmd, f"arcrepack-{suffix}", "--update")
                 self.assertNotEqual(stamp, marker.stat().st_mtime_ns)

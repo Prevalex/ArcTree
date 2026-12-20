@@ -46,12 +46,14 @@ function Install-PythonApp($App, $Previous, $State) {
         if ($wheels.Length -ne 1) { throw 'Expected one ArcTree wheel in wheel\.' }
         $project = $wheels[0]
     }
+    $fromSource = $project -eq $PSScriptRoot
     if ($State.TarZst) { $project += '[tar-zst]' }
     Invoke-Checked $State.Runtime @('-I','-m','pip','--isolated','--disable-pip-version-check',
         'install','--no-compile','--target',$App,$project)
     $info = [IO.Directory]::GetDirectories($App, 'arctree-*.dist-info')
     if ($info.Length -ne 1) { throw 'Cannot identify installed Python version.' }
     $State.Version = [IO.Path]::GetFileName($info[0]) -replace '^arctree-|\.dist-info$', ''
+    if ($fromSource) { $State.SourceVersion = $State.Version }
     # pip's generic launchers use the global interpreter without our private target.
     foreach ($command in $commands) { [IO.File]::Delete("$App\bin\$command.exe") }
     # Both Windows editions expose the bundle's updater from the outer bin.
@@ -67,6 +69,10 @@ function Install-PowerShellApp($App, $State) {
             throw 'Cannot identify the Windows bundle version.'
         }
         $State.Version = $Matches[1]
+    } else {
+        # Keep Version='source' for the updater even on a clean Git tag.
+        . "$PSScriptRoot\ArcTree-PS\modules\Version.ps1"
+        $State.SourceVersion = Get-ArcTreeSourceVersion
     }
     $source = "$PSScriptRoot\ArcTree-PS"
     foreach ($scriptName in 'ArcTree','ArcRePack','RenameArchiveSlash','Build') {

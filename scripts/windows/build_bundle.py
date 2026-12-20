@@ -23,6 +23,7 @@ def build_bundle(output: Path, wheel: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "x", compression=ZIP_DEFLATED) as bundle:
         bundle.write(wheel, "wheel/" + wheel.name)
+        bundle.writestr("ArcTree-PS/VERSION", wheel.name.split("-")[1] + "\n")
         for name in files:
             bundle.write(ROOT / name, name)
 

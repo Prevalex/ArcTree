@@ -5,9 +5,10 @@ $usage = @'
 usage: ArcRePack.ps1 [-h] [--config FILE] [--input-password-file FILE]
                      [--password-file FILE | --no-encryption] [--fips] [--overwrite]
                      source result
-       ArcRePack.ps1 --check-update | --update
+       ArcRePack.ps1 --version | --check-update | --update
 
 Repack one ZIP, RAR or 7z volume family without changing the source or backup state.
+  --version                    show local version, implementation and installation method
   --check-update               check GitHub Releases for this Windows PowerShell edition
   --update                     install a newer version of this edition
   --config FILE                shared ArcTree JSON configuration
@@ -24,6 +25,11 @@ function Stop-Usage([string]$Message) {
     exit 2
 }
 
+if ($args.Count -eq 1 -and $args[0] -ceq '--version') {
+    . "$PSScriptRoot/modules/Version.ps1"
+    Show-ArcTreeVersion 'ArcRePack'
+    exit 0
+}
 if ($args.Count -eq 1 -and $args[0] -cin '--check-update','--update') {
     & "$PSScriptRoot/modules/InvokeUpdate.ps1" -CheckOnly:($args[0] -ceq '--check-update')
     exit 0

@@ -16,6 +16,7 @@ Python 3.12+, в Windows — 3.12.10+ или 3.13+: для закрытых вр
 После [установки через pipx](../README.md#установка-через-pipx) можно вызывать
 `arcrepack source.zip result.7z` из любого каталога. Для запуска из исходников
 замените `arcrepack` на `python ArcRePack.py`; параметры совпадают.
+Команда `arcrepack --version` показывает локальную версию, реализацию и способ установки.
 В Windows команды `arcrepack --check-update` и `arcrepack --update`
 [проверяют и обновляют](windows.md#обновление-из-github-releases) ArcRePack и ArcTree вместе.
 

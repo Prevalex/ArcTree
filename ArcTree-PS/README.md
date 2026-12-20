@@ -15,6 +15,8 @@
 вне исходного дерева. Замените `D:\Data` и `E:\Backup` своими путями.
 
 ```powershell
+pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 --version
+pwsh -NoProfile -File .\ArcTree-PS\ArcRePack.ps1 --version
 pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 backup -h
 pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 backup D:\Data E:\Backup -a 7z --incremental --dry-run
 pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 backup D:\Data E:\Backup -a 7z --incremental
