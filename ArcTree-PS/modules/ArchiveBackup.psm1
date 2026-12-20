@@ -44,7 +44,7 @@ function Assert-EncryptionPolicy($Context, $Entries) {
     if ($Context.Secret -or $Context.AllowDecryption -or !$Entries) { return }
     foreach ($entry in $Entries.psbase.Values) {
         if ([string]$entry['settings'] -cmatch '^encrypted-v1:') {
-            Stop-ArchiveOperation 'This source has encrypted archives: supply --password-file or --no-encryption --rebuild'
+            Stop-ArchiveOperation 'This source has encrypted archives: supply --password, --password-file or --no-encryption --rebuild'
         }
     }
 }
@@ -347,11 +347,14 @@ function Invoke-TreeBackup($Options, $Destination) {
         if (!$labels.Add((Get-SourceLabel $source))) { Stop-ArchiveOperation 'Source folders would create colliding archive names' }
     }
     $incremental = $Options['incremental'] -or $Options['group-size'] -or $Options['fft'] -or $Options['verify-content'] -or
-        $Options['rebuild'] -or $Options['password-file'] -or $profile.backend -eq 'tar.zst'
+        $Options['rebuild'] -or $Options['password-file'] -or $Options.ContainsKey('password') -or $profile.backend -eq 'tar.zst'
     Assert-BackupDestination $Destination $incremental
     Assert-ArchiveOptions $profile
     $secret = $null
-    if ($Options['password-file']) {
+    if ($Options.ContainsKey('password')) {
+        $profile = Get-EncryptedProfile $profile -Fips:([bool]$Options['fips'])
+        $secret = Resolve-ArchivePassword $null $Options['password'] 'Backup'
+    } elseif ($Options['password-file']) {
         $profile = Get-EncryptedProfile $profile -Fips:([bool]$Options['fips'])
         $pass = Resolve-ArchivePath $Options['password-file']
         $secret = Read-ArchivePassword $pass ($sources + @($Destination))
@@ -362,7 +365,7 @@ function Invoke-TreeBackup($Options, $Destination) {
                 Stop-ArchiveOperation 'The password file must be outside the source and destination'
             }
         }
-    } elseif ($Options['fips']) { Stop-ArchiveOperation '--fips requires --password-file and SecureZIP' }
+    } elseif ($Options['fips']) { Stop-ArchiveOperation '--fips requires a password and SecureZIP' }
     if ($Options['group-size'] -and $null -eq $profile.recursive_arguments) { Stop-ArchiveOperation '--group-size requires recursive_arguments' }
     if ($Options.Contains('store-only')) {
         if ([string]::IsNullOrWhiteSpace($Options['store-only'])) { Stop-ArchiveOperation '--store-only requires a non-empty list' }
@@ -420,7 +423,8 @@ function Invoke-TreeBackup($Options, $Destination) {
 # Dispatch CLI operations without importing the repacker or resolving archivers for maintenance.
 function Invoke-ArcTree([hashtable]$Options) {
     if ($Options['export-config']) {
-        if ($Options['dry-run'] -or $Options['password-file'] -or $Options['no-encryption'] -or $Options['fips']) {
+        if ($Options['dry-run'] -or $Options['password-file'] -or $Options.ContainsKey('password') -or
+            $Options['no-encryption'] -or $Options['fips']) {
             Stop-ArchiveOperation '--export-config cannot be combined with --dry-run or encryption options'
         }
         $target = Resolve-ArchivePath $Options['export-config']

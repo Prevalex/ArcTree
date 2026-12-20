@@ -9,11 +9,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 
 def default_config_path() -> Path:
     """Use the checkout JSON for source/editable runs; wheels fall back to the built-in profiles."""
@@ -252,6 +253,7 @@ def encryption_family(archiver: ArchiverConfig) -> str | None:
 
 def configure_encryption(
     archiver: ArchiverConfig, password_file: Path | None, *, fips: bool = False,
+    password: str | Literal[True] | None = None,
     sources: Sequence[Path] = (), destination: Path | None = None,
 ) -> tuple[ArchiverConfig, ArchiveEncryption | None]:
     """Resolve one UTF-8 secret before writes; reject conflicting raw encryption options."""
@@ -260,20 +262,64 @@ def configure_encryption(
                 "zip": r"-(?:pass.*|crypt.*|cd(?:=.*)?|fips.*|recipient.*|sfx.*)"}
     if family and any(re.fullmatch(patterns[family], argument, re.IGNORECASE)
                       for argument in (*archiver.arguments, *(archiver.recursive_arguments or ()))):
-        raise ArcTreeError("Configure encryption with --password-file and --fips, not raw archiver arguments",
+        raise ArcTreeError("Use --password or --password-file and optional --fips for encryption",
                            ExitCode.INVALID_ARGUMENTS)
-    if fips and (password_file is None or family != "zip"):
-        raise ArcTreeError("--fips requires --password-file and SecureZIP (PkZipC)", ExitCode.INVALID_ARGUMENTS)
-    if password_file is None:
+    requested = password_file is not None or password is not None
+    if fips and (not requested or family != "zip"):
+        raise ArcTreeError("--fips requires a password and SecureZIP (PkZipC)", ExitCode.INVALID_ARGUMENTS)
+    if not requested:
         return archiver, None
     if family is None:
-        raise ArcTreeError("--password-file supports only RAR, 7z and SecureZIP (PkZipC)",
+        raise ArcTreeError("Password encryption supports only RAR, 7z and SecureZIP (PkZipC)",
                            ExitCode.INVALID_ARGUMENTS)
     if archiver.extension.casefold() != {"rar": "rar", "7z": "7z", "zip": "zip"}[family]:
         raise ArcTreeError("Encrypted profiles must use the native .rar, .7z or .zip extension",
                            ExitCode.INVALID_ARGUMENTS)
-    password_input = read_password_file(password_file, excluded=(*sources, *((destination,) if destination else ())))
+    password_input = resolve_password(password_file, password, "Backup",
+                                      excluded=(*sources, *((destination,) if destination else ())))
     return encrypt_profile(archiver, password_input, fips=fips)
+
+
+def _interactive_stdin() -> bool:
+    if not sys.stdin or sys.stdin.closed or not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    # Windows reports isatty() for NUL too. getpass would wait on the console anyway.
+    import ctypes
+    import msvcrt
+
+    try:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_uint())))
+    except (OSError, ValueError):
+        return False
+
+
+def resolve_password(path: Path | None, value: str | Literal[True] | None, label: str,
+                     *, excluded: Sequence[Path] = ()) -> bytes | None:
+    """True requests a hidden prompt. Never fall back to echoed or piped input."""
+    if path is not None:
+        if value is not None:
+            raise ArcTreeError("Choose only one password source for each archive", ExitCode.INVALID_ARGUMENTS)
+        return read_password_file(path, excluded=excluded)
+    if value is None:
+        return None
+    if value is True:
+        import getpass
+        import warnings
+
+        if not _interactive_stdin():
+            raise ArcTreeError("Hidden password input requires an interactive terminal. Use a password file instead",
+                               ExitCode.INVALID_ARGUMENTS)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                value = getpass.getpass(f"{label} password: ")
+        except (EOFError, OSError, getpass.GetPassWarning):
+            raise ArcTreeError("Cannot read a hidden password. Use a password file instead",
+                               ExitCode.INVALID_ARGUMENTS) from None
+    return encode_password(value)
 
 
 def read_password_file(password_file: Path, *, excluded: Sequence[Path] = ()) -> bytes:
@@ -351,7 +397,7 @@ def check_encrypted_archive(executable: Path, encryption: ArchiveEncryption, arc
     result = (runner or run_archiver)(command, cwd=archive.parent, password_input=encryption.password_input, quiet=True)
     if result.returncode != 0:
         raise ArcTreeError("Encrypted archive check failed; verify the password and archive. "
-                           "To change the password, repeat backup with --password-file and --rebuild",
+                           "To change the password, repeat backup with the new password and --rebuild",
                            ExitCode.BACKUP_STATE_ERROR)
 
 

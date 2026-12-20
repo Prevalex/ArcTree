@@ -42,6 +42,8 @@ Example: pwsh -File ArcTree.ps1 backup "@backup.lst" D:\Backup --incremental
   --exclude-from FILE      additional UTF-8 ignore rules
   --store-only LIST        extensions to store without compression (RAR)
   --password-file FILE     encrypt contents and internal names
+  --password [TEXT]        encrypt and imply --incremental. Omit TEXT after paths
+                           for a hidden prompt. Explicit text is visible in process arguments
   --no-encryption          explicitly remove encryption with --rebuild
   --fips                   enable SecureZIP FIPS mode for encrypted ZIP
 '@
@@ -85,7 +87,8 @@ switch -CaseSensitive ($command) {
     }
     default { Stop-TreeUsage 'unknown command' }
 }
-$options = @{Command=$command; Invocation=$args -join ' '}
+$options = @{Command=$command}
+$publicArgs = $args.Clone()
 $aliases = @{'-s'='--slash';'-b'='--square';'--square-brackets'='--square';'--square_brackets'='--square';'-store-only'='--store-only';'-a'='--archiver'}
 $paths = @()
 $literal = $false
@@ -97,10 +100,24 @@ for ($i = $start; $i -lt $args.Count; $i++) {
     if ($token -cmatch '^-a([^=].*)$') { $token = '--archiver=' + $Matches[1] }
     $key, $value = $token -csplit '=', 2
     if ($key -cin $aliases.Keys) { $key = $aliases[$key] }
-    if (!$key.StartsWith('--')) { Stop-TreeUsage "unknown option $key" }
+    if (!$key.StartsWith('--')) { Stop-TreeUsage 'unknown option' }
     $name = $key.Substring(2)
+    if ($command -ceq 'backup' -and $name -ceq 'password') {
+        if ($options.ContainsKey('password')) { Stop-TreeUsage 'specify --password only once' }
+        # Redact the exact token consumed by the parser before formatting the log header.
+        if ($null -ne $value) {
+            $publicArgs[$i] = '--password=[hidden]'
+        } elseif ($i + 1 -lt $args.Count -and !([string]$args[$i + 1]).StartsWith('-')) {
+            $value = [string]$args[++$i]
+            $publicArgs[$i] = '[hidden]'
+        } else {
+            $value = $true
+        }
+        $options['password'] = $value
+        continue
+    }
     if ($name -cin $flags -and $null -eq $value) { $options[$name] = $true; continue }
-    if ($name -cnotin $values) { Stop-TreeUsage "unexpected option $key" }
+    if ($name -cnotin $values) { Stop-TreeUsage 'unexpected option' }
     if ($null -eq $value) {
         if ($i + 1 -ge $args.Count -or (([string]$args[$i+1]).StartsWith('-') -and $args[$i+1] -notmatch '^-\d+$')) {
             if ($name -ne 'export-config') { Stop-TreeUsage "$key requires a value" }
@@ -122,7 +139,9 @@ for ($i = $start; $i -lt $args.Count; $i++) {
     $options[$name] = $value
 }
 if ($options['slash'] -and $options['square']) { Stop-TreeUsage 'choose one naming style' }
-if ($options['no-encryption'] -and $options.Contains('password-file')) { Stop-TreeUsage 'conflicting encryption options' }
+if (@($options.Keys | Where-Object { $_ -cin 'password','password-file','no-encryption' }).Count -gt 1) {
+    Stop-TreeUsage 'conflicting encryption options'
+}
 if ($command -eq 'cleanup' -and !$options['unfinished']) { Stop-TreeUsage '--unfinished required' }
 if ($command -eq 'backup') {
     if ($paths.Count -gt 2 -or (!$options['export-config'] -and $paths.Count -ne 2)) { Stop-TreeUsage 'sourcePath and destPath required' }
@@ -130,6 +149,7 @@ if ($command -eq 'backup') {
 } elseif ($paths.Count -eq 1) { $options.Destination=$paths[0] }
 else { Stop-TreeUsage 'one destination required' }
 
+$options.Invocation = $publicArgs -join ' '
 $code = 130
 try {
     Import-Module (Join-Path $PSScriptRoot 'modules/ArchiveBackup.psm1') -Scope Local

@@ -76,12 +76,12 @@ def validate_encryption_policy(entries: Mapping[str, Any], *, encryption: Archiv
                                allow_decryption: bool, rebuild: bool) -> None:
     """Require explicit authorization before replacing or removing tracked encrypted archives."""
     if allow_decryption and (encryption is not None or not rebuild):
-        raise ArcTreeError("--no-encryption requires --rebuild and cannot use --password-file",
+        raise ArcTreeError("--no-encryption requires --rebuild and cannot use a password",
                            ExitCode.INVALID_ARGUMENTS)
     if encryption is None and not allow_decryption and any(
         str(entry.get("settings", "")).startswith(ENCRYPTED_SETTINGS_PREFIX) for entry in entries.values()
     ):
-        raise ArcTreeError("This source has encrypted archives: supply --password-file, "
+        raise ArcTreeError("This source has encrypted archives: supply --password or --password-file, "
                            "or explicitly use --no-encryption --rebuild", ExitCode.INVALID_ARGUMENTS)
 
 
@@ -2198,10 +2198,13 @@ def create_argument_parser() -> argparse.ArgumentParser:
     encryption_options = parser.add_mutually_exclusive_group()
     encryption_options.add_argument("--password-file", type=Path, metavar="FILE",
                                     help="encrypt contents and internal names using one UTF-8 passphrase; implies --incremental")
+    encryption_options.add_argument("--password", nargs="?", const=True, action="append", metavar="TEXT",
+                                    help="encrypt and imply --incremental. Omit TEXT after paths for a hidden prompt. "
+                                         "Explicit text is visible in process arguments")
     encryption_options.add_argument("--no-encryption", action="store_true",
                                     help="explicitly remove encryption; requires --rebuild")
     parser.add_argument("--fips", action="store_true",
-                        help="enable SecureZIP FIPS mode; requires --password-file and PkZipC")
+                        help="enable SecureZIP FIPS mode; requires a password and PkZipC")
     name_style = parser.add_mutually_exclusive_group()
     name_style.add_argument(
         "-s",
@@ -2283,6 +2286,15 @@ def create_argument_parser() -> argparse.ArgumentParser:
     return root_parser
 
 
+def public_invocation(argv: Sequence[str], password: str | bool | None) -> list[str]:
+    """Remove a literal password before the invocation reaches any backup or dry-run log."""
+    if not isinstance(password, str):
+        return [sys.argv[0], *argv]
+    # Match complete argv tokens before quoting, including spaces, quotes and '=' in the secret.
+    redactions = {password: "[hidden]", "--password=" + password: "--password=[hidden]"}
+    return [sys.argv[0], *(redactions.get(token, token) for token in argv)]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     if version.show_version("ArcTree", argv):
         return 0
@@ -2290,7 +2302,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if update is not None:
         return update
     parser = create_argument_parser()
-    arguments = parser.parse_args(argv)
+    args = sys.argv[1:] if argv is None else argv
+    if any(arg == "--password" or arg.startswith("--password=") for arg in args):
+        # argparse's default error echoes unrecognized arguments, including misplaced passwords.
+        arguments, extra = parser.parse_known_args(args)
+        if extra:
+            parser.error("unexpected arguments. Use --password=TEXT for a leading dash")
+    else:
+        arguments = parser.parse_args(args)
     parser = arguments.command_parser
 
     try:
@@ -2304,8 +2323,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report_path=arguments.report,
                 fft=arguments.fft,
             )
+        if arguments.password and len(arguments.password) > 1:
+            parser.error("specify --password only once")
+        password = arguments.password[0] if arguments.password else None
+        encrypted = password is not None or arguments.password_file is not None
         if arguments.export_config is not None:
-            if arguments.dry_run or arguments.password_file is not None or arguments.no_encryption or arguments.fips:
+            if arguments.dry_run or encrypted or arguments.no_encryption or arguments.fips:
                 raise ArcTreeError("--export-config cannot be combined with --dry-run or encryption options",
                                    ExitCode.INVALID_ARGUMENTS)
             export_config(arguments.export_config)
@@ -2346,9 +2369,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         validate_unique_source_namespaces(sources)
         incremental = bool(arguments.incremental or arguments.rebuild or arguments.verify_content
                            or arguments.fft or arguments.group_size is not None or archiver.backend == "tar.zst"
-                           or arguments.password_file is not None)
+                           or encrypted)
         validate_backup_destination(destination, incremental=incremental)
-        archiver, encryption = configure_encryption(archiver, arguments.password_file, fips=arguments.fips,
+        archiver, encryption = configure_encryption(archiver, arguments.password_file, password=password, fips=arguments.fips,
                                                     sources=sources, destination=destination)
         if incremental or arguments.no_encryption:
             try:
@@ -2386,7 +2409,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ) if archiver.recursive_arguments is not None else None,
                 )
         executable = resolve_archiver(archiver)
-        invocation = [sys.argv[0], *(argv if argv is not None else sys.argv[1:])]
+        invocation = public_invocation(args, password)
         highest_return_code = 0
         for source_number, source in enumerate(sources, start=1):
             if len(sources) > 1:

@@ -1,3 +1,4 @@
+import getpass
 import hashlib
 import json
 import os
@@ -254,8 +255,8 @@ class WorkflowTests(unittest.TestCase):
             return {"Source archive password: ": self.old.read_text(),
                     "New result archive password: ": self.new.read_text()}[label]
 
-        with patch.object(sys, "stdin") as stdin, patch.object(repack.getpass, "getpass", side_effect=prompt) as read:
-            stdin.isatty.return_value = True
+        with patch.object(archives, "_interactive_stdin", return_value=True), \
+                patch.object(getpass, "getpass", side_effect=prompt) as read:
             self.assertEqual(0, repack.main([str(self.source), str(self.target), "--password", "--input-password"]))
             self.assertEqual(["Source archive password: ", "New result archive password: "],
                              [call.args[0] for call in read.call_args_list])
@@ -264,7 +265,7 @@ class WorkflowTests(unittest.TestCase):
     def test_conflicts_and_bad_passwords_do_not_prompt_echo_or_replace_the_result(self):
         self.target.write_bytes(b"previous")
         base = [str(self.source), str(self.target), "--overwrite"]
-        with patch.object(sys, "stdin", StringIO("private input")), patch.object(repack.getpass, "getpass") as read:
+        with patch.object(sys, "stdin", StringIO("private input")), patch.object(getpass, "getpass") as read:
             for options, code in (
                 (["--password", "--no-encryption"], 2),
                 (["--input-password", "--input-password-file", str(self.old)], 2),
@@ -284,9 +285,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_hidden_prompt_never_falls_back_to_echo_and_interrupt_returns_130(self):
         args = [str(self.source), str(self.target), "--input-password"]
-        with patch.object(sys, "stdin") as stdin, patch.object(repack.getpass, "getpass") as read:
-            stdin.isatty.return_value = True
-            read.side_effect = repack.getpass.GetPassWarning
+        with patch.object(archives, "_interactive_stdin", return_value=True), patch.object(getpass, "getpass") as read:
+            read.side_effect = getpass.GetPassWarning
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
                 repack.run_cli(args)
             self.assertEqual(101, error.exception.code)

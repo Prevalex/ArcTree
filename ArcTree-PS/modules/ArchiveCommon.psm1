@@ -134,7 +134,7 @@ function Assert-ArchiveOptions($Profile) {
         'zip' { '^-(?:pass|crypt|cd(?:=|$)|fips|recipient|sfx)' }
     }
     if ($pattern -and (($Profile.arguments + $Profile.recursive_arguments) -match $pattern)) {
-        Stop-ArchiveOperation 'Configure encryption with --password-file and --fips, not raw archiver arguments'
+        Stop-ArchiveOperation 'Use --password or --password-file and optional --fips for encryption'
     }
 }
 
@@ -159,6 +159,22 @@ function Read-ArchivePassword([string]$Path, [string[]]$ExcludedRoots = @()) {
         }
     }
     return ConvertTo-ArchivePassword $secret
+}
+
+function Resolve-ArchivePassword($Path, $Value, [string]$Label) {
+    if ($Path) {
+        if ($null -ne $Value) { Stop-ArchiveOperation 'Choose only one password source for each archive' }
+        return Read-ArchivePassword $Path
+    }
+    if ($null -eq $Value) { return }
+    if ($Value -is [bool]) {
+        if ([Console]::IsInputRedirected) {
+            Stop-ArchiveOperation 'Hidden password input requires an interactive terminal. Use a password file instead'
+        }
+        try { $Value = Read-Host -Prompt "$Label password" -MaskInput }
+        catch { Stop-ArchiveOperation 'Cannot read a hidden password. Use a password file instead' }
+    }
+    return ConvertTo-ArchivePassword $Value
 }
 
 function ConvertTo-ArchivePassword([string]$Secret) {
@@ -325,5 +341,5 @@ function Get-ArchiveVolumes([string]$Nominal, [switch]$Repack, $Index) {
 }
 
 Export-ModuleMember -Function Stop-ArchiveOperation, Resolve-ArchivePath, Get-ArchiveProfiles, Get-ArchiveFamily,
-    Assert-ArchiveOptions, Read-ArchivePassword, ConvertTo-ArchivePassword, Get-EncryptedProfile, Resolve-ArchiveExecutable,
+    Assert-ArchiveOptions, Read-ArchivePassword, Resolve-ArchivePassword, ConvertTo-ArchivePassword, Get-EncryptedProfile, Resolve-ArchiveExecutable,
     Get-WindowsCommandLength, Invoke-ArchiveProcess, Assert-ArchiveIntegrity, Get-ArchiveVolumes, Import-ArchiveHelper

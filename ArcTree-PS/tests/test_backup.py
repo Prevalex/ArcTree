@@ -94,7 +94,8 @@ class BackupTests(unittest.TestCase):
         tool = [sys.executable, "-B", ROOT / "ArcTree.py"] if python else [
             "pwsh", "-NoProfile", "-NonInteractive", "-File", PS / "ArcTree.ps1"]
         result = subprocess.run([*tool, *map(str, args)], cwd=self.root, env=dict(os.environ, PYTHONUTF8="1"),
-                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=90)
         output = result.stdout + result.stderr
         self.assertEqual(expected, result.returncode, output)
         self.assertNotIn("public test secret", output)
@@ -330,6 +331,41 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(backup.state_checksum(manifest), manifest["sha256"])
         self.assertEqual({}, self.state_pair()["sources"]["a"])
         self.assertEqual(b"other", (self.dest / "untracked.zip").read_bytes())
+
+    @unittest.skipUnless(shutil.which("7z"), "Requires 7-Zip")
+    def test_password_modes_share_encrypted_state_without_logging_secrets_even_on_failure(self):
+        secret = "public test secret=17"
+        password_file = self.root / "example.pass"
+        password_file.write_text(secret, encoding="utf-8")
+        (self.src / "item.txt").write_bytes(b"test input")
+        args = ["backup", self.src, self.dest, "-a", "7z"]
+        for options, python, expected in (
+            (["--password", secret], False, 0),
+            (["--password-file", password_file], True, 0),
+            (["--password=" + secret], False, 0),
+            (["--password", "wrong public test secret"], False, 108),
+            (["--password=wrong public test secret"], True, 108),
+        ):
+            with self.subTest(python=python, expected=expected):
+                output = self.cli(*args, *options, python=python, expected=expected)
+                if expected == 0 and options[0] != "--password-file":
+                    self.assertIn("[hidden]", output)
+                self.state_pair()
+                self.assertTrue(list(self.dest.glob("*.Log")))
+                for path in self.dest.iterdir():
+                    if path.suffix.lower() in (".log", ".json", ".bak"):
+                        self.assertNotIn("public test secret", path.read_text(encoding="utf-8"))
+        before = snapshot(self.dest)
+        self.assertIn("[hidden]", self.cli(*args, "--password", secret, "--dry-run"))
+        self.assertIn("interactive terminal", self.cli(*args, "--password", expected=101))
+        self.assertEqual(before, snapshot(self.dest))
+
+    def test_password_conflicts_cannot_export_or_disable_encryption(self):
+        args = ["backup", self.src, self.dest, "--password"]
+        for options in (["--password-file", "test.pass"], ["--no-encryption", "--rebuild"], ["--password=public test secret"]):
+            self.cli(*args, *options, expected=2)
+        self.cli(*args, "--export-config", self.dest / "bad.json", expected=101)
+        self.assertEqual([], list(self.dest.iterdir()))
 
     @unittest.skipUnless(shutil.which("7z"), "Requires 7-Zip")
     def test_encrypted_scope_requires_password_and_explicit_decryption(self):

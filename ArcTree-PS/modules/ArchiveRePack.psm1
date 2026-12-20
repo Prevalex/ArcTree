@@ -211,22 +211,6 @@ function Publish-ArchiveVolumes($Staged, $Target, $Transaction, [switch]$Overwri
     return $published
 }
 
-function Resolve-RepackPassword($Path, $Value, [string]$Label) {
-    if ($Path) {
-        if ($null -ne $Value) { Stop-ArchiveOperation 'Choose only one password source for each archive' }
-        return Read-ArchivePassword $Path
-    }
-    if ($null -eq $Value) { return }
-    if ($Value -is [bool]) {
-        if ([Console]::IsInputRedirected) {
-            Stop-ArchiveOperation 'Hidden password input requires an interactive terminal. Use a password file instead'
-        }
-        try { $Value = Read-Host -Prompt "$Label password" -MaskInput }
-        catch { Stop-ArchiveOperation 'Cannot read a hidden password. Use a password file instead' }
-    }
-    return ConvertTo-ArchivePassword $Value
-}
-
 # Stage a complete family, verify tree and content with independent reads, then publish.
 # No backup state or source directories participate in this transaction.
 function Invoke-ArcRePack(
@@ -262,8 +246,8 @@ function Invoke-ArcRePack(
     $executable = Resolve-ArchiveExecutable $profile.executable
     $reader = Get-RepackReader $sourceFamily $profiles
     $verifier = Get-RepackReader $family $profiles
-    $inputSecret = Resolve-RepackPassword $InputPasswordFile $InputPassword 'Source archive'
-    $outputSecret = Resolve-RepackPassword $PasswordFile $Password 'New result archive'
+    $inputSecret = Resolve-ArchivePassword $InputPasswordFile $InputPassword 'Source archive'
+    $outputSecret = Resolve-ArchivePassword $PasswordFile $Password 'New result archive'
     $lockPath = [Path]::Combine($parent, '.' + [Path]::GetFileName($target) + '.arcrepack.lock')
     $lock = [File]::Open($lockPath, 'CreateNew', 'Write', 'None')
     try {

@@ -24,6 +24,11 @@ pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 status E:\Backup --report D:\repo
 pwsh -NoProfile -File .\ArcTree-PS\ArcTree.ps1 archive cleanup E:\Backup --unfinished --dry-run
 ```
 
+Для [шифрования](../README.md#шифрование) добавьте после путей `--password`
+для скрытого запроса, `--password "Example password"` для явного ввода
+или `--password-file FILE`. ArcTree скрывает значение в журнале. Явный
+текст остаётся видимым в аргументах процесса и может сохраниться в истории оболочки.
+
 Для нескольких источников передайте `"@D:\Config\ArcTree.lst"` вместо папки.
 Работают [исключения](../README.md#исключения), `--group-size`, `--group-depth`,
 `--verify-content`, `--fft`, `--rebuild`, оба стиля имён и

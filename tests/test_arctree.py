@@ -1268,6 +1268,65 @@ class EncryptionTests(unittest.TestCase):
             if path.suffix in (".Log", ".json", ".bak"):
                 self.assertNotIn(self.password, path.read_text(encoding="utf-8"))
 
+    def test_literal_password_is_redacted_before_formatting_logs_state_and_dry_run(self):
+        self.password = ' Demo="private-token" '
+        for options in (("--password", self.password), ("--password=" + self.password,)):
+            with self.subTest(joined=len(options) == 1):
+                code, output = self.backup(*options, encrypted=False)
+                self.assertEqual(0, code)
+                self.assertIn("[hidden]", output)
+                self.assertNotIn("private-token", output)
+                self.assertTrue(self.commands)
+                for command, password_input, _ in self.commands:
+                    self.assertNotIn("private-token", repr(command))
+                    self.assertEqual((self.password + "\n").encode(), password_input)
+                self.commands.clear()
+                logs = list(self.destination.glob("*.Log"))
+                self.assertTrue(logs)
+                for path in logs:
+                    self.assertIn("[hidden]", path.read_text(encoding="utf-8"))
+                before = directory_snapshot(self.destination)
+                self.assertNotIn("private-token", repr(before))
+                code, output = self.backup(*options, "--dry-run", encrypted=False)
+                self.assertEqual(0, code)
+                self.assertNotIn("private-token", output)
+                self.assertEqual([], self.commands)
+                self.assertEqual(before, directory_snapshot(self.destination))
+
+    def test_one_hidden_prompt_per_source_list_and_file_password_can_resume(self):
+        other = self.root / "Other"
+        other.mkdir()
+        (other / "file.txt").write_text("test", encoding="utf-8")
+        sources = self.root / "sources.lst"
+        sources.write_text(f"{self.source}\n{other}\n", encoding="utf-8")
+        with patch.object(self, "source", "@" + str(sources)), \
+                patch.object(ArcTree.archive_common, "_interactive_stdin", return_value=True), \
+                patch("getpass.getpass", return_value=self.password) as prompt:
+            code, output = self.backup("--password", encrypted=False)
+            self.assertEqual(0, code)
+            prompt.assert_called_once_with("Backup password: ")
+            self.assertNotIn(self.password, output)
+        self.assertEqual(2, len(ArcTree.load_backup_state(self.destination / ArcTree.STATE_FILENAME)["sources"]))
+        self.assertIn("Unchanged:", self.backup()[1])
+
+    def test_password_conflicts_empty_and_noninteractive_input_fail_before_writes(self):
+        before = directory_snapshot(self.destination)
+        with open(os.devnull) as null, patch.object(sys, "stdin", null), patch("getpass.getpass") as prompt:
+            for options, expected in (
+                (("--password", "--password-file", str(self.password_file)), 2),
+                (("--password", "private-token", "--no-encryption", "--rebuild"), 2),
+                (("--password", "--password=private-token"), 2),
+                (("--password", "--export-config", str(self.destination / "bad.json")), 101),
+                (("--password=",), 101),
+                (("--password",), 101),
+            ):
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    self.backup(*options, encrypted=False)
+                self.assertEqual(expected, error.exception.code)
+            prompt.assert_not_called()
+        self.assertEqual([], self.commands)
+        self.assertEqual(before, directory_snapshot(self.destination))
+
     def test_repeat_checks_headers_and_skips_but_wrong_password_requires_explicit_rebuild(self):
         self.backup()
         self.commands.clear()

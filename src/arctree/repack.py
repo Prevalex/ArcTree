@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import hashlib
 import os
 import re
@@ -10,7 +9,6 @@ import shutil
 import signal
 import stat
 import tempfile
-import warnings
 import zipfile
 import zlib
 from collections.abc import Sequence
@@ -21,6 +19,7 @@ from typing import Literal
 import sys
 
 from . import archive_common as archives
+from .archive_common import resolve_password
 from . import updates, version
 
 
@@ -398,26 +397,6 @@ def publish(staged: Path, target: Path, rollback: Path, *, overwrite: bool) -> l
                                    archives.ExitCode.ARCHIVE_NOT_CREATED) from None
         raise
     return published
-
-
-def resolve_password(path: Path | None, value: str | Literal[True] | None, label: str) -> bytes | None:
-    """True requests a hidden prompt. Never fall back to echoed or piped input."""
-    if path is not None:
-        if value is not None:
-            fail("Choose only one password source for each archive")
-        return archives.read_password_file(path)
-    if value is None:
-        return None
-    if value is True:
-        if not sys.stdin or not sys.stdin.isatty():
-            fail("Hidden password input requires an interactive terminal. Use a password file instead")
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                value = getpass.getpass(f"{label} password: ")
-        except (EOFError, OSError, getpass.GetPassWarning):
-            fail("Cannot read a hidden password. Use a password file instead")
-    return archives.encode_password(value)
 
 
 def repack(source: Path, target: Path, *, config: Path = archives.DEFAULT_CONFIG_PATH,
