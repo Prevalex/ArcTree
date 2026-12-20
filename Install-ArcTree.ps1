@@ -23,6 +23,9 @@ if ($env:OS -ne 'Windows_NT') { throw 'This installer requires Windows.' }
 . "$PSScriptRoot\scripts\windows\UserPath.ps1"
 
 $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
+# DirectoryInfo expands 8.3 aliases such as RUNNER~1. Use the same spelling
+# for PATH, inventory offsets and cleanup checks, even before the root exists.
+$Root = [IO.DirectoryInfo]::new($Root).FullName
 if ($Root -match '[;%]') { throw 'Choose an installation path without ; or %.' }
 $commands = 'arctree','arcrepack','arctree-rename-slash'
 $marker = '.arctree-install.json'

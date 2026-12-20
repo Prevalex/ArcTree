@@ -1,4 +1,5 @@
 """Exercise a trusted installer ZIP in temporary directories, without writing user PATH."""
+import ctypes
 import os
 import subprocess
 import sys
@@ -51,6 +52,12 @@ class WindowsInstallation(unittest.TestCase):
     def test_side_by_side_update_and_removal_leave_other_commands_and_data_intact(self):
         self.manage("Install", "-PythonExe", sys.executable)
         self.assertEqual(2, self.manage("Status").count("installed in"))
+        # Some Windows TEMP paths mix short user names and long directory names.
+        short = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(self.cwd), short, len(short))
+        if 0 < size < len(short):
+            with patch.object(self, "root", Path(short.value) / self.root.name):
+                self.assertEqual(2, self.manage("Status").count("installed in"))
         path = os.pathsep.join([str(self.root / name / "bin") for name in ("Python", "PowerShell")]
                                + [os.environ["PATH"]])
         with patch.dict(os.environ, PATH=path):
