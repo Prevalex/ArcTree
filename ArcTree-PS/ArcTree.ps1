@@ -11,6 +11,9 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $usage = @'
 usage: ArcTree.ps1 {backup,status,archive} ...
+       ArcTree.ps1 --check-update | --update
+  --check-update  check GitHub Releases for this Windows PowerShell edition
+  --update        install a newer version of this edition
   backup    create or update directory archives
   status    report problems in a backup destination
   archive   manage unfinished archives
@@ -53,6 +56,10 @@ function Stop-TreeUsage([string]$Reason) {
 }
 
 if (!$args.Count) { Stop-TreeUsage 'command required' }
+if ($args.Count -eq 1 -and $args[0] -cin '--check-update','--update') {
+    & "$PSScriptRoot/modules/InvokeUpdate.ps1" -CheckOnly:($args[0] -ceq '--check-update')
+    exit 0
+}
 if ($args[0] -cin '-h','--help') { [Console]::WriteLine($usage); exit 0 }
 $command = $args[0]
 $start = 1

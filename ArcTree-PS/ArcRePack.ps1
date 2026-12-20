@@ -5,8 +5,11 @@ $usage = @'
 usage: ArcRePack.ps1 [-h] [--config FILE] [--input-password-file FILE]
                      [--password-file FILE | --no-encryption] [--fips] [--overwrite]
                      source result
+       ArcRePack.ps1 --check-update | --update
 
 Repack one ZIP, RAR or 7z volume family without changing the source or backup state.
+  --check-update               check GitHub Releases for this Windows PowerShell edition
+  --update                     install a newer version of this edition
   --config FILE                shared ArcTree JSON configuration
   --input-password-file FILE   UTF-8 passphrase for the source
   --password-file FILE         encrypt the result with a new passphrase
@@ -19,6 +22,11 @@ function Stop-Usage([string]$Message) {
     [Console]::Error.WriteLine($usage)
     [Console]::Error.WriteLine("ArcRePack.ps1: error: $Message")
     exit 2
+}
+
+if ($args.Count -eq 1 -and $args[0] -cin '--check-update','--update') {
+    & "$PSScriptRoot/modules/InvokeUpdate.ps1" -CheckOnly:($args[0] -ceq '--check-update')
+    exit 0
 }
 
 # Parse Python-style options without PowerShell's parameter abbreviation or wildcard expansion.

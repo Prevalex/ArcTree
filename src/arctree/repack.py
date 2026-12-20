@@ -18,6 +18,7 @@ from pathlib import Path
 import sys
 
 from . import archive_common as archives
+from . import updates
 
 
 def fail(message: str) -> None:
@@ -475,7 +476,7 @@ def repack(source: Path, target: Path, *, config: Path = archives.DEFAULT_CONFIG
 
 
 def create_argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=updates.HELP)
     parser.add_argument("source", type=Path)
     parser.add_argument("result", type=Path)
     parser.add_argument("--config", type=Path, default=archives.DEFAULT_CONFIG_PATH, help="shared ArcTree JSON configuration")
@@ -489,6 +490,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    update = updates.dispatch(argv)
+    if update is not None:
+        return update
     parser = create_argument_parser()
     args = parser.parse_args(argv)
     try:

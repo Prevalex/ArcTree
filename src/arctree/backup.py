@@ -30,7 +30,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any, TextIO
 
-from . import archive_common
+from . import archive_common, updates
 from .archive_common import (
     DEFAULT_CONFIG, DEFAULT_CONFIG_PATH, WINDOWS_COMMAND_LINE_LIMIT,
     ArchiveEncryption, ArchiverConfig, ArcTreeError, ExitCode,
@@ -2158,6 +2158,7 @@ def archive_size(value: str) -> int:
 def create_argument_parser() -> argparse.ArgumentParser:
     root_parser = argparse.ArgumentParser(
         description="Back up directory trees, report problems, and clean unfinished archives",
+        epilog=updates.HELP,
     )
     commands = root_parser.add_subparsers(dest="command", required=True)
     parser = commands.add_parser(
@@ -2283,6 +2284,9 @@ def create_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    update = updates.dispatch(argv)
+    if update is not None:
+        return update
     parser = create_argument_parser()
     arguments = parser.parse_args(argv)
     parser = arguments.command_parser

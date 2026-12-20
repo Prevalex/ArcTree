@@ -150,6 +150,21 @@ function New-Installation($Folder, $Name, $Previous, $OwnPath) {
     [IO.File]::WriteAllText("$Folder\$marker", ($state | ConvertTo-Json))
 }
 
+function Retire-RunningLauncher($Item) {
+    # The caller must stay alive to return the update's exit code to cmd.exe.
+    # Only its old image is locked. All other files can be removed immediately.
+    if (!$Item.Launcher) { return }
+    $retired = Join-Path $Root ".retired-$([guid]::NewGuid().ToString('N')).exe"
+    [IO.File]::Move("$($Item.Old)\bin\$($Item.Launcher)", $retired)
+    $hostExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+    $start = [Diagnostics.ProcessStartInfo]::new("$PSHOME\$hostExe")
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.EnvironmentVariables['ARCTREE_RETIRED_EXE'] = $retired
+    $start.Arguments = '-NoProfile -NonInteractive -Command "Wait-Process -Id $env:ARCTREE_UPDATE_LAUNCHER_PID -ErrorAction SilentlyContinue; [IO.File]::Delete($env:ARCTREE_RETIRED_EXE)"'
+    [Diagnostics.Process]::Start($start).Dispose()
+}
+
 function Remove-InstallerTree($Folder) {
     $dir = [IO.DirectoryInfo]::new($Folder)
     if ($dir.Parent.FullName -ne [IO.DirectoryInfo]::new($Root).FullName -or
@@ -213,6 +228,14 @@ try {
             Old = Join-Path $Root ".old-$id"
             Previous = $previous
             Published = $false
+            Launcher = $null
+        }
+        if ($Action -eq 'Update' -and $env:ARCTREE_UPDATE_LAUNCHER_PID) {
+            $caller = Get-Process -Id ([int]$env:ARCTREE_UPDATE_LAUNCHER_PID) -ErrorAction SilentlyContinue
+            if ($caller -and $caller.Path -and [IO.Path]::GetDirectoryName($caller.Path) -eq $bin -and
+                $caller.Name -match '^(arctree|arcrepack)-(py|ps)$') {
+                $item.Launcher = [IO.Path]::GetFileName($caller.Path)
+            }
         }
         $items += $item
         if (!$remove) { New-Installation $item.New $name $previous $own }
@@ -251,6 +274,7 @@ try {
         Write-Output "$Action $($item.Name) OK - $($item.Folder)\bin"
         if ($item.Previous) {
             $null = Read-Installation $item.Old $item.Name
+            Retire-RunningLauncher $item
             Remove-InstallerTree $item.Old
         }
     }

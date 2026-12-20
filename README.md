@@ -41,8 +41,22 @@ arcrepack-ps -h
 
 ### Обновление из GitHub Releases
 
-В Windows после установки через pipx с версии 0.1.3 или из Windows ZIP
-с версии 0.1.2 команды доступны в PowerShell из любого каталога.
+С версии 0.1.4 в Windows используйте из любого каталога в cmd.exe или PowerShell
+одну из команд проверки или обновления.
+
+```text
+arctree --check-update
+arctree --update
+arcrepack --check-update
+arcrepack --update
+```
+
+ArcTree и ArcRePack обновляются вместе. Достаточно выполнить одну команду
+`--update`. Имена без суффикса относятся к pipx, а `-py` и `-ps` выбирают
+соответствующую версию из Windows ZIP.
+
+Чтобы проверить или обновить сразу все установки, используйте PowerShell
+(pipx с 0.1.3 или Windows ZIP с 0.1.2).
 
 ```powershell
 Update-ArcTree.ps1 -CheckOnly

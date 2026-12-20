@@ -13,6 +13,27 @@ from pathlib import Path
 from unittest.mock import patch
 
 from arctree import rename_slash as RenameArchiveSlash
+from arctree import backup, repack, updates
+
+
+class UpdateOptionTests(unittest.TestCase):
+    def test_update_options_are_standalone_and_never_consume_archive_paths(self):
+        with patch.object(updates, "updater_location") as locate, redirect_stderr(StringIO()):
+            for tool in (backup, repack):
+                for args in (["--check-update", "--update"], ["--update", "source", "target"]):
+                    with self.subTest(tool=tool.__name__, args=args), self.assertRaises(SystemExit) as error:
+                        tool.main(args)
+                    self.assertEqual(2, error.exception.code)
+                for flag in ("--check-update", "--update"):
+                    self.assertIn(flag, tool.create_argument_parser().format_help())
+            locate.assert_not_called()
+
+    def test_each_command_returns_the_updater_exit_code(self):
+        with patch.object(updates, "dispatch", return_value=37) as dispatch:
+            for tool in (backup, repack):
+                for flag in ("--check-update", "--update"):
+                    self.assertEqual(37, tool.main([flag]))
+                    dispatch.assert_called_with([flag])
 
 
 class RenameEntryPointTests(unittest.TestCase):

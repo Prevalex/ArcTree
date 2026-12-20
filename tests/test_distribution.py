@@ -121,6 +121,19 @@ class DistributionTests(unittest.TestCase):
                     destination / "Source.tar.zst")
                 updater = root / "bin" / "Update-ArcTree.ps1"
                 self.assertTrue(updater.is_file())
+                if os.name == "nt":
+                    child_env["PATH"] = str(root / "bin") + os.pathsep + child_env["PATH"]
+                    (root / "Update-ArcTree.ps1").write_text("exit 99")
+                    (installed / "Scripts" / "Update-ArcTree.ps1").write_text(
+                        "param([string] $Edition, [switch] $CheckOnly)\n"
+                        "if ($Edition -ne 'Pipx') { exit 98 }\n"
+                        "if ($CheckOnly) { 'check'; exit 0 }\n"
+                        "exit 37\n", encoding="ascii")
+                    for tool in ("arctree", "arcrepack"):
+                        cmd = ("cmd.exe", "/d", "/c", tool)
+                        self.assertIn("check", run(*cmd, "--check-update").stdout)
+                        run(*cmd, "--update", expected=37)
+                        run(*cmd, "--update", "--check-update", expected=2)
                 pipx("uninstall", "arctree")
                 self.assertFalse(os.path.lexists(updater))
 

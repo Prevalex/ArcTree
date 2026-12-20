@@ -21,7 +21,7 @@ internal static class Launcher
         return "";
     }
 
-    private static int Main()
+    private static int Main(string[] arguments)
     {
         try
         {
@@ -49,8 +49,10 @@ internal static class Launcher
             }
             // The child handles console interrupts and owns any cleanup.
             Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) { e.Cancel = true; };
-            using (Process child = Process.Start(new ProcessStartInfo(host, args + ArgumentTail())
-                { UseShellExecute = false }))
+            var start = new ProcessStartInfo(host, args + ArgumentTail()) { UseShellExecute = false };
+            if (arguments.Length == 1 && arguments[0] == "--update")
+                start.EnvironmentVariables["ARCTREE_UPDATE_LAUNCHER_PID"] = Process.GetCurrentProcess().Id.ToString();
+            using (Process child = Process.Start(start))
             {
                 child.WaitForExit();
                 return child.ExitCode;
