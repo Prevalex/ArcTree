@@ -1,4 +1,4 @@
-name: Publish to PyPI and TestPyPI
+name: Publish to TestPyPI, PyPI and GitHub Releases
 
 on:
   push:
@@ -30,6 +30,8 @@ jobs:
     name: Restore and validate an interrupted release
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     permissions:
       contents: read
       actions: read
@@ -48,11 +50,25 @@ jobs:
           run-id: ${{ inputs.source_run_id }}
           github-token: ${{ github.token }}
       - name: Verify original CI, tag commit, versions and TestPyPI hashes
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_RUN_ID: ${{ inputs.source_run_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
-        run: python scripts/resume_release.py "$SOURCE_RUN_ID" "$RELEASE_TAG" dist
+        run: |
+          python scripts/resume_release.py "$SOURCE_RUN_ID" "$RELEASE_TAG" dist
+          echo "commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-installer
+          path: installer/
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: installer/ArcTree-Windows.zip
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: python-distributions
@@ -130,3 +146,29 @@ jobs:
           name: python-distributions
           path: dist/
       - uses: pypa/gh-action-pypi-publish@v1.14.3
+
+  github-release:
+    name: Publish the tested Windows installer
+    needs: [publish-pypi, restore-artifacts]
+    if: ${{ !cancelled() && needs.publish-pypi.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist/
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-installer
+          path: installer/
+      - name: Verify tag, wheel and assets before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_COMMIT: ${{ needs.restore-artifacts.outputs.commit || github.sha }}
+        run: python3 scripts/windows/github_release.py

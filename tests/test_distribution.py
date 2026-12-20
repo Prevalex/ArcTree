@@ -45,6 +45,8 @@ class DistributionTests(unittest.TestCase):
                              "scripts/check_release.py"}.issubset(names))
             self.assertNotIn("ArcTree.lst", names)
             self.assertNotIn("!E.tst.zip", names)
+            self.assertNotIn("Install-ArcTree.ps1", names)
+            self.assertFalse(any(name.startswith(("scripts/windows/", "ArcTree-PS/")) for name in names))
 
     def test_pipx_installs_each_distribution_with_all_commands_and_optional_tar_writer(self):
         for distribution in (self.wheel, self.sdist):

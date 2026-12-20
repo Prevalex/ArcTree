@@ -24,6 +24,7 @@ class ReleaseResumeTests(unittest.TestCase):
         self.run = {"event": "push", "head_branch": "v0.1.0", "head_sha": "abc",
                     "path": ".github/workflows/publish.yml"}
         self.jobs = [{"name": "checks / Build wheel from sdist", "conclusion": "success"},
+                     {"name": "checks / Windows installer with the tested wheel", "conclusion": "success"},
                      {"name": "checks / Tests", "conclusion": "success"},
                      {"name": "Publish verified distributions to TestPyPI", "conclusion": "success"}]
 
@@ -34,7 +35,8 @@ class ReleaseResumeTests(unittest.TestCase):
                 validate_source_run({**self.run, field: value}, self.jobs, "v0.1.0", "abc")
 
     def test_resume_rejects_failed_checks_and_missing_testpypi_publication(self):
-        for jobs in (self.jobs[:-1], [*self.jobs[:1], {"name": "checks / Tests", "conclusion": "failure"}, self.jobs[-1]]):
+        for jobs in (self.jobs[:-1], self.jobs[:1] + self.jobs[2:],
+                     [*self.jobs[:2], {"name": "checks / Tests", "conclusion": "failure"}, self.jobs[-1]]):
             with self.subTest(jobs=jobs), self.assertRaises(ValueError):
                 validate_source_run(self.run, jobs, "v0.1.0", "abc")
 

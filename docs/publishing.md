@@ -1,4 +1,4 @@
-# Публикация на PyPI
+# Публикация на PyPI и в GitHub Releases
 
 Один дистрибутив `arctree` устанавливает `arctree`, `arcrepack` и
 `arctree-rename-slash`. Версия вычисляется `setuptools-scm` из Git-тега:
@@ -46,6 +46,8 @@ API-токены и secrets для обоих индексов не нужны: 
 метаданные проверяются `twine check --strict`, а оба файла устанавливаются
 через pipx в Windows и Linux. Тесты запускают все три CLI вне checkout,
 проверяют встроенную конфигурацию, отказ без extra и backup с `tar-zst`.
+На Windows отдельное задание проверяет модули PowerShell, собирает [ZIP](windows.md)
+с уже готовым wheel и проверяет установку обеих версий, обновление и удаление.
 Проверки с внешними архиваторами выполняются только при наличии программ.
 В job сборки отдельно проверяются настоящий стабильный тег, prerelease и
 отказ публикации dirty-сборки во временном Git-репозитории.
@@ -75,14 +77,14 @@ sdist. `dist/` и `dist-check/` исключены из Git. pipx-тест ис�
    исходниках менять не нужно. Создайте тег на нужном коммите:
 
    ```text
-   git tag -a v0.1.0 -m "ArcTree 0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.1.1 -m "ArcTree 0.1.1"
+   git push origin v0.1.1
    ```
 
    Для prerelease используйте PEP 440, например `v0.2.0rc1`. Оба типа
    выпуска проходят весь путь до PyPI. Между тегами SCM вычисляет dev-версию
    для разработки; такой wheel можно проверить локально, но выпуск его отклонит.
-2. Push тега запускает [Publish to PyPI and TestPyPI](../.github/workflows/publish.yml).
+2. Push тега запускает [публикацию](../.github/workflows/publish.yml).
    CI получает полную историю и теги, строит sdist и wheel из sdist.
    [`check_release.py`](../scripts/check_release.py) требует точного совпадения
    версии обоих файлов с тегом и отклоняет dev/local-версии, в том числе
@@ -96,9 +98,14 @@ sdist. `dist/` и `dist-check/` исключены из Git. pipx-тест ис�
    обновился, установка повторяется до пяти раз с паузами по десять секунд.
 4. После успешной проверки другой job загружает **те же wheel и sdist** в
    PyPI без пересборки. Если настроены reviewers, подтвердите deployment.
-   GitHub Release с описанием изменений можно создать на уже выпущенном теге;
-   его публикация повторно ничего не загружает.
-5. Проверьте [PyPI](https://pypi.org/project/arctree/) и установку:
+5. После PyPI [скрипт выпуска](../scripts/windows/github_release.py) проверяет
+   коммит тега и побайтовое совпадение wheel внутри ZIP. В черновик GitHub Release
+   загружаются `ArcTree-<версия>-Windows.zip` и `.zip.sha256`. После сверки
+   обеих контрольных сумм черновик публикуется. Версии a, b и rc получают
+   отметку prerelease. Только этому заданию нужен `contents: write` для
+   встроенного токена GitHub Actions.
+6. Проверьте [GitHub Releases](https://github.com/Prevalex/ArcTree/releases),
+   [PyPI](https://pypi.org/project/arctree/) и установку.
 
    ```text
    pipx install arctree
@@ -112,6 +119,11 @@ Python-файлов без Git и без метаданных sdist не зам�
 Основания выбора описаны в [ADR 013](adr/013-tagged-package-releases.md).
 
 ## Повтор после сбоя
+
+Если PyPI уже принял файлы, а публикация ZIP прервалась, выберите
+**Re-run failed jobs**. Задание догрузит недостающие файлы своего черновика.
+При изменении тега, несовпадении хешей или чужом черновике оно остановится.
+Не перезапускайте успешные загрузки в индексы.
 
 Оба индекса запрещают перезапись опубликованного файла версии. Если завершён
 TestPyPI, а проверка установки или PyPI упали, используйте **Re-run failed jobs**:
@@ -128,13 +140,14 @@ jobs допустим, если ни один индекс ещё не прин�
 тег. После проверки и отправки исправления в `main` используйте ручной режим:
 
 ```text
-gh workflow run publish.yml --ref main -f release_tag=v0.1.0 -f source_run_id=ORIGINAL_RUN_ID
+gh workflow run publish.yml --ref main -f release_tag=v0.1.1 -f source_run_id=ORIGINAL_RUN_ID
 ```
 
-Он разрешён только из `main` и восстанавливает артефакты исходного запуска
+Он разрешён только из `main` и восстанавливает `python-distributions` и
+`windows-installer` исходного запуска
 без сборки и повторной загрузки в TestPyPI. Проверяются коммит исходного тега,
 успех всех исходных CI jobs и загрузки TestPyPI, версии и SHA-256 обоих файлов
-в TestPyPI. Затем повторяются установка через pipx и публикация в PyPI.
+в TestPyPI. Затем выполняются установка через pipx, публикация в PyPI и GitHub Release.
 Если артефакты Actions уже удалены, этот режим отклонит запуск.
 
 Администратор на время ручного запуска добавляет ветку `main` в Deployment

@@ -50,6 +50,7 @@ jobs:
         env:
           ARCTREE_TEST_BUILD: '1'
         run: python -m unittest discover -s tests -p test_release.py -v
+      - run: python scripts/windows/test_github_release.py -v
       - run: python -m build
       - run: python -m twine check --strict dist/*
       - name: Require distribution versions to match the release tag
@@ -90,3 +91,29 @@ jobs:
           # pipx rejects existing interpreters below the runner's world-writable /opt tool cache.
           ARCTREE_TEST_PYTHON: ${{ runner.os == 'Linux' && '/usr/bin/python3' || '' }}
         run: python -m unittest discover -s tests -p test_distribution.py -v
+
+  windows-installer:
+    name: Windows installer with the tested wheel
+    needs: build
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist/
+      - run: pwsh -NoProfile -File ArcTree-PS/tests/Run-Tests.ps1
+      - run: python scripts/windows/build_bundle.py installer/ArcTree-Windows.zip --dist dist
+      - run: python scripts/windows/test_installer.py installer/ArcTree-Windows.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: installer/ArcTree-Windows.zip
+          if-no-files-found: error

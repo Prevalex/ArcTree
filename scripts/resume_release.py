@@ -17,6 +17,7 @@ def validate_source_run(run: dict, jobs: list[dict], tag: str, commit: str) -> N
         raise ValueError("Source run must be the publish workflow for this exact tag and commit")
     checks = [job for job in jobs if job["name"].startswith("checks / ")]
     if (not checks or not any("Build wheel from sdist" in job["name"] for job in checks)
+            or not any("Windows installer with the tested wheel" in job["name"] for job in checks)
             or any(job.get("conclusion") != "success" for job in checks)):
         raise ValueError("All original release checks must have succeeded")
     if not any(job["name"] == "Publish verified distributions to TestPyPI"

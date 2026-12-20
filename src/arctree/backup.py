@@ -567,14 +567,48 @@ def reject_name_alias(directory: Path, name: str, existing_names: set[str]) -> N
                            ExitCode.INVALID_ARGUMENTS)
 
 
-def find_archive_artifacts(archive_path: Path) -> list[Path]:
+class ArchiveIndex:
+    """Index names for one destination session. File type and metadata stay live."""
+
+    def __init__(self, destination: Path):
+        self.names: set[str] = set()
+        self._buckets: dict[str, dict[str, Path]] = {}
+        for path in destination.iterdir():
+            self.add(path)
+
+    @staticmethod
+    def _keys(path: Path) -> Iterable[str]:
+        # x.zip and x.z01 share a stem. x.7z.001 and x.part1.rar need one more
+        # suffix removed. The regular matcher still decides membership.
+        stem = file_name_key(path.stem)
+        yield stem
+        if "." in stem:
+            yield Path(stem).stem
+
+    def add(self, path: Path) -> None:
+        self.names.add(path.name)
+        for key in self._keys(path):
+            self._buckets.setdefault(key, {})[path.name] = path
+
+    def remove(self, path: Path) -> None:
+        self.names.discard(path.name)
+        for key in self._keys(path):
+            self._buckets[key].pop(path.name, None)
+
+    def candidates(self, archive: Path) -> Iterable[Path]:
+        return self._buckets.get(file_name_key(archive.stem), {}).values()
+
+
+def find_archive_artifacts(archive_path: Path, index: ArchiveIndex | None = None) -> list[Path]:
     """Find a regular archive or its RAR/7z split-volume files."""
-    candidates = archive_path.parent.iterdir()
+    candidates = index.candidates(archive_path) if index is not None else archive_path.parent.iterdir()
     if os.name != "nt":
-        candidates = list(candidates)
-        reject_name_alias(archive_path.parent, archive_path.name, {path.name for path in candidates})
+        if index is None:
+            candidates = list(candidates)
+        names = index.names if index is not None else {path.name for path in candidates}
+        reject_name_alias(archive_path.parent, archive_path.name, names)
     artifacts = [candidate for candidate in candidates
-                 if candidate.is_file() and is_archive_artifact(archive_path.name, candidate.name)]
+                 if is_archive_artifact(archive_path.name, candidate.name) and candidate.is_file()]
 
     return sorted(artifacts, key=lambda item: file_name_key(item.name))
 
@@ -1192,9 +1226,12 @@ def file_snapshot(job: ArchiveJob, archiver: ArchiverConfig,
     return files
 
 
-def artifact_snapshot(archive_path: Path) -> dict:
-    return {path.name: {"size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
-            for path in find_archive_artifacts(archive_path)}
+def artifact_snapshot(archive_path: Path, index: ArchiveIndex | None = None) -> dict:
+    result = {}
+    for path in find_archive_artifacts(archive_path, index):
+        info = path.stat()
+        result[path.name] = {"size": info.st_size, "mtime_ns": info.st_mtime_ns}
+    return result
 
 
 def metadata_matches(previous: Mapping[str, Any], current: Mapping[str, Any], *, fft: bool) -> bool:
@@ -1384,16 +1421,16 @@ def save_backup_state(path: Path, state: dict) -> None:
     write_state_copy(path, contents)
 
 
-def promote_archive(staged: Path, target: Path, rollback: Path) -> None:
+def promote_archive(staged: Path, target: Path, rollback: Path, index: ArchiveIndex | None = None) -> None:
     """Replace all volumes, rolling back on an ordinary filesystem failure."""
     if os.name != "nt":
-        existing_names = {path.name for path in target.parent.iterdir()}
+        existing_names = index.names if index is not None else {path.name for path in target.parent.iterdir()}
         for artifact in find_archive_artifacts(staged):
             reject_name_alias(target.parent, artifact.name, existing_names)
     moved_old = []
     moved_new = []
     try:
-        for old in find_archive_artifacts(target):
+        for old in find_archive_artifacts(target, index):
             saved = rollback / old.name
             replace_with_retry(old, saved)
             moved_old.append((saved, old))
@@ -1407,12 +1444,20 @@ def promote_archive(staged: Path, target: Path, rollback: Path) -> None:
         for saved, old in moved_old:
             replace_with_retry(saved, old)
         raise
+    if index is not None:
+        for _, old in moved_old:
+            index.remove(old)
+        for final in moved_new:
+            index.add(final)
 
 
 def compatible_archive_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Ignore known per-entry compression policies; retain paths, selection and unknown options."""
     if settings.get("backend") == "tar.zst":
-        settings = {key: value for key, value in settings.items() if key not in ("compression_level", "threads")}
+        # Internal writers share the PAX/Zstandard format across Python and PowerShell.
+        # The interpreter's module path and timestamp are not part of that contract.
+        settings = {key: value for key, value in settings.items()
+                    if key not in ("compression_level", "threads", "executable_path", "executable_mtime_ns")}
     family = PureWindowsPath(settings["executable"]).stem.casefold()
     patterns = {
         "pkzipc": r"-(?:level=[0-9]|max|deflate(?:64)?|silent=.+)",
@@ -1447,6 +1492,10 @@ def archive_settings_fingerprints(
 
     fingerprint = digest(compatible)
     accepted = {fingerprint, digest(effective)}
+    if archiver.backend == "tar.zst":
+        # Recognize the pre-port fingerprint when the original Python writer is still installed.
+        accepted.add(digest({**compatible, "executable_path": settings["executable_path"],
+                             "executable_mtime_ns": settings["executable_mtime_ns"]}))
     candidates = [dict(settings)]
     # Older states contain only a hash, so arbitrary previous commands cannot
     # be recovered. Recognize the shipped defaults without guessing user options.
@@ -1492,12 +1541,15 @@ def run_incremental_backup(
             key = json.dumps([os.path.normcase(str(source)), archiver.name, use_slash], ensure_ascii=False)
             entries = state["sources"].setdefault(key, {})
             validate_encryption_policy(entries, encryption=encryption, allow_decryption=allow_decryption, rebuild=rebuild)
+            index = ArchiveIndex(destination)
             if encryption is not None and not rebuild and not dry_run:
                 for entry in entries.values():
                     if str(entry.get("settings", "")).startswith(ENCRYPTED_SETTINGS_PREFIX):
-                        artifacts = find_archive_artifacts(destination / entry["archive"])
+                        archive = destination / entry["archive"]
+                        artifacts = find_archive_artifacts(archive, index)
                         if artifacts:
-                            check_encrypted_archive(executable, encryption, destination / entry["archive"], headers_only=True)
+                            first = archive if archive.is_file() else artifacts[0]
+                            check_encrypted_archive(executable, encryption, first, headers_only=True)
             for code, message in snapshot.issues:
                 print(f"Warning [{code}]: {message}", file=sys.stderr)
             if snapshot.exists and snapshot.issues and not dry_run:
@@ -1560,7 +1612,7 @@ def run_incremental_backup(
                 for job, before in jobs:
                     relative = job.directory.relative_to(source).as_posix()
                     previous = entries.get(relative, {})
-                    artifacts = artifact_snapshot(job.archive_path)
+                    artifacts = artifact_snapshot(job.archive_path, index)
                     job_fingerprint, compatible_fingerprints = archive_settings_fingerprints(
                         settings, archiver, job, encrypted=encryption is not None)
                     same_settings = previous.get("settings") in compatible_fingerprints
@@ -1613,7 +1665,7 @@ def run_incremental_backup(
                                    f"{command_info}")
                         if previous.get("archive") and previous["archive"] != job.archive_path.name:
                             old_path = destination / previous["archive"]
-                            if find_archive_artifacts(old_path):
+                            if find_archive_artifacts(old_path, index):
                                 write_dry_run_action(log, counts, "REMOVE", old_path,
                                                      detail="after successful replacement")
                         continue
@@ -1636,7 +1688,7 @@ def run_incremental_backup(
                     operation = "preparing the working archive"
                     try:
                         if not must_rebuild:
-                            for artifact in find_archive_artifacts(job.archive_path):
+                            for artifact in find_archive_artifacts(job.archive_path, index):
                                 shutil.copy2(artifact, staging / artifact.name)
                         staged_job = replace(job, archive_path=staged_path)
                         operation = "running the archiver"
@@ -1664,13 +1716,14 @@ def run_incremental_backup(
                             shutil.rmtree(staging)
                             continue
                         operation = "replacing the destination archive"
-                        promote_archive(staged_path, job.archive_path, rollback)
+                        promote_archive(staged_path, job.archive_path, rollback, index)
                         # An extension change leaves a different old archive to remove.
                         if previous.get("archive") and previous["archive"] != job.archive_path.name:
-                            for old in find_archive_artifacts(destination / previous["archive"]):
+                            for old in find_archive_artifacts(destination / previous["archive"], index):
                                 old.unlink()
+                                index.remove(old)
                         entries[relative] = {"archive": job.archive_path.name, "files": after,
-                            "settings": job_fingerprint, "artifacts": artifact_snapshot(job.archive_path),
+                            "settings": job_fingerprint, "artifacts": artifact_snapshot(job.archive_path, index),
                             "work_directories": work_directories}
                         operation = "saving state after archive replacement"
                         save_backup_state(state_path, state)
@@ -1707,14 +1760,15 @@ def run_incremental_backup(
                                               in entries[relative].get("work_directories", {}).items()
                                               if backup_marker_exists(destination / name)}
                             if dry_run:
-                                detail = ("obsolete archive; after successful backup" if find_archive_artifacts(old_path)
+                                detail = ("obsolete archive; after successful backup" if find_archive_artifacts(old_path, index)
                                           else "obsolete state record; no archive files")
                                 if remaining_work:
                                     detail += "; retain PENDING state until associated working directories are cleaned"
                                 write_dry_run_action(log, counts, "REMOVE", old_path, detail=detail)
                                 continue
-                            for artifact in find_archive_artifacts(old_path):
+                            for artifact in find_archive_artifacts(old_path, index):
                                 artifact.unlink()
+                                index.remove(artifact)
                             if remaining_work:
                                 entries[relative] = {**entries[relative], "pending": True,
                                                      "work_directories": remaining_work}

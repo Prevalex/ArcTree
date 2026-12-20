@@ -210,6 +210,22 @@ class TarZstdTests(unittest.TestCase):
         self.assertEqual(104, raised.exception.code)
         self.assertEqual(before, directory_snapshot(self.destination))
 
+    def test_internal_writer_identity_is_portable_and_accepts_the_installed_legacy_writer(self):
+        profile = ArcTree.load_archiver_configs(self.config_path)["tar.zst"]
+        job = ArcTree.ArchiveJob(self.source, self.destination / "Source.tar.zst", "*")
+        settings = asdict(profile)
+        for field in ("recursive_arguments", "store_only"):
+            del settings[field]
+        settings.update(executable_path="env/zstandard/__init__.py", executable_mtime_ns=123, hashes=True)
+        legacy = {key: value for key, value in settings.items() if key not in ("compression_level", "threads")}
+        legacy.update(recursive=False, settings_policy="compression-independent-v1")
+        old_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+        current, accepted = ArcTree.archive_settings_fingerprints(settings, profile, job)
+        self.assertIn(old_hash, accepted)
+        moved = dict(settings, executable_path="other/writer", executable_mtime_ns=456)
+        self.assertEqual(current, ArcTree.archive_settings_fingerprints(moved, profile, job)[0])
+        self.assertNotEqual(current, ArcTree.archive_settings_fingerprints(dict(moved, hashes=False), profile, job)[0])
+
     def test_selected_files_and_source_paths_are_preserved_for_folders_and_groups(self):
         self.require_zstandard()
         for grouped in (False, True):
@@ -2392,6 +2408,20 @@ class PathAndNamingTests(unittest.TestCase):
 
             self.assertEqual([first_part, second_part], artifacts)
 
+    def test_index_preserves_volume_matching_for_dotted_and_overlapping_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            for suffix in ("7z.002", "7z.001", "7z.tmp", "part1.rar", "part2.rar",
+                           "part1.rar.001", "Z01", "z02", "zip", "tar.zst"):
+                (folder / f"[a.b].{suffix}").touch()
+            (folder / "[a.b].7z.003").mkdir()
+            index = ArcTree.ArchiveIndex(folder)
+            for extension in ("7z", "rar", "part1.rar", "zip", "tar.zst", "missing"):
+                archive = folder / f"[a.b].{extension}"
+                with self.subTest(extension=extension):
+                    self.assertEqual(ArcTree.find_archive_artifacts(archive),
+                                     ArcTree.find_archive_artifacts(archive, index))
+
     def test_destination_inside_source_is_rejected(self) -> None:
         source = Path("source").resolve()
 
@@ -2851,6 +2881,27 @@ class IncrementalTests(unittest.TestCase):
 
     def contents(self):
         return json.loads(self.archive.read_text())
+
+    def test_unchanged_jobs_share_one_destination_scan_and_leave_both_state_copies_intact(self):
+        (self.source / "sub").mkdir()
+        (self.source / "sub" / "file.txt").write_text("second")
+        self.assertEqual(0, self.run_backup())
+        state = self.destination / ArcTree.STATE_FILENAME
+        expected = state.read_bytes()
+        iterdir = Path.iterdir
+        scans = []
+
+        def counted(path):
+            if path == self.destination:
+                scans.append(path)
+            return iterdir(path)
+
+        with patch.object(Path, "iterdir", counted), patch("arctree.backup.execute_archive_job") as launch:
+            self.assertEqual(0, self.run_backup())
+            launch.assert_not_called()
+        self.assertEqual([self.destination], scans)
+        self.assertEqual(expected, state.read_bytes())
+        self.assertEqual(expected, ArcTree.state_backup_path(state).read_bytes())
 
     def test_command_limit_failure_keeps_the_previous_archive_and_dry_run_changes_nothing(self):
         self.assertEqual(0, self.run_backup())
@@ -3605,6 +3656,7 @@ class IncrementalTests(unittest.TestCase):
         rollback.mkdir()
         new1 = staged / old1.name
         new1.write_text("new1")
+        index = ArcTree.ArchiveIndex(self.destination)
         real_replace = Path.replace
         def fail_new(path, destination):
             if path == new1:
@@ -3612,10 +3664,13 @@ class IncrementalTests(unittest.TestCase):
             return real_replace(path, destination)
         with patch.object(Path, "replace", fail_new):
             with self.assertRaises(PermissionError):
-                ArcTree.promote_archive(staged / "test.rar", target, rollback)
+                ArcTree.promote_archive(staged / "test.rar", target, rollback, index)
+        self.assertEqual([old1, old2], ArcTree.find_archive_artifacts(target, index))
         self.assertEqual("old1", old1.read_text())
         self.assertEqual("old2", old2.read_text())
-        ArcTree.promote_archive(staged / "test.rar", target, rollback)
+        ArcTree.promote_archive(staged / "test.rar", target, rollback, index)
+        self.assertEqual([old1], ArcTree.find_archive_artifacts(target, index))
+        self.assertNotIn(old2.name, index.names)
         self.assertEqual("new1", old1.read_text())
         self.assertFalse(old2.exists())
         self.assertEqual("keep", unrelated.read_text())
