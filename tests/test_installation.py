@@ -21,13 +21,20 @@ class UpdateOptionTests(unittest.TestCase):
         with patch.object(updates, "updater_location") as locate, redirect_stderr(StringIO()):
             for tool in (backup, repack):
                 for args in (["--check-update", "--update"], ["--update", "source", "target"],
-                             ["--version", "--update"], ["--version", "source", "target"]):
+                             ["--version", "--update"], ["--version", "source", "target"],
+                             ["-V", "source", "target"], ["-v"], ["-V", "backup", "--dry-run"]):
                     with self.subTest(tool=tool.__name__, args=args), self.assertRaises(SystemExit) as error:
                         tool.main(args)
                     self.assertEqual(2, error.exception.code)
-                for flag in ("--version", "--check-update", "--update"):
-                    self.assertIn(flag, tool.create_argument_parser().format_help())
             locate.assert_not_called()
+
+    def test_standalone_flags_are_listed_as_options_in_root_help(self):
+        for tool in (backup, repack):
+            help_text = tool.create_argument_parser().format_help()
+            options = help_text.partition("\noptions:\n")[2]
+            for flag in ("-V, --version", "--check-update", "--update"):
+                with self.subTest(tool=tool.__name__, flag=flag):
+                    self.assertRegex(options, rf"(?m)^  {flag}\s")
 
     def test_each_command_returns_the_updater_exit_code(self):
         with patch.object(updates, "dispatch", return_value=37) as dispatch:
@@ -132,6 +139,10 @@ class SourceEntryPointTests(unittest.TestCase):
                                         cwd=directory, capture_output=True, text=True, timeout=20)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertRegex(result.stdout.strip(), rf"^{name} \S+ \(Python, source\)$")
+                short = subprocess.run([sys.executable, "-S", str(repository / f"{name}.py"), "-V"],
+                                       cwd=directory, capture_output=True, text=True, timeout=20)
+                self.assertEqual(0, short.returncode, short.stderr)
+                self.assertEqual(result.stdout, short.stdout)
 
     def test_source_launchers_work_without_installation_outside_the_checkout(self):
         repository = Path(__file__).resolve().parents[1]

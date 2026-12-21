@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 
-HELP = "--version shows the local version, implementation and installation method. "
+FLAGS = ("-V", "--version")
 
 
 def _source_version(root: Path) -> str:
@@ -58,9 +58,9 @@ def _installation() -> tuple[str, str]:
 
 
 def show_version(program: str, argv: Sequence[str] | None) -> bool:
-    """Handle only a standalone --version, leaving archive arguments untouched."""
+    """Handle a standalone version request without consulting the updater."""
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or args[0] != "--version":
+    if len(args) != 1 or args[0] not in FLAGS:
         return False
     version, method = _installation()
     print(f"{program} {version} (Python, {method})")

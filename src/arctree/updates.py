@@ -6,8 +6,10 @@ import sys
 from collections.abc import Sequence
 
 
-HELP = ("Windows: --check-update checks GitHub Releases. --update installs a newer "
-        "version of this installation. Use either option alone.")
+OPTIONS = {
+    "--check-update": "check GitHub Releases for updates (Windows only)",
+    "--update": "update this installation (Windows only)",
+}
 
 
 def updater_location() -> tuple[Path, str]:
@@ -24,7 +26,7 @@ def updater_location() -> tuple[Path, str]:
 def dispatch(argv: Sequence[str] | None) -> int | None:
     """Return the updater exit code, or None to leave normal CLI parsing untouched."""
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or args[0] not in ("--check-update", "--update"):
+    if len(args) != 1 or args[0] not in OPTIONS:
         return None
     if sys.platform != "win32":
         print("Automatic updates require Windows. For pipx use: pipx upgrade arctree", file=sys.stderr)

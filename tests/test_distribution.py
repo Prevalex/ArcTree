@@ -99,8 +99,9 @@ class DistributionTests(unittest.TestCase):
                 for name in ("arctree", "arcrepack", "arctree-rename-slash"):
                     self.assertIn("usage:", cli(name, "-h").stdout)
                 for tool in ("ArcTree", "ArcRePack"):
-                    self.assertEqual(f"{tool} {self.version} (Python, pipx)",
-                                     cli(tool.lower(), "--version").stdout.strip())
+                    for flag in ("-V", "--version"):
+                        self.assertEqual(f"{tool} {self.version} (Python, pipx)",
+                                         cli(tool.lower(), flag).stdout.strip())
                 self.assertIn("usage:", run(python, "-m", "arctree", "-h").stdout)
                 cli("arcrepack", expected=2)
                 cli("arctree", "backup", "--export-config", "exported.json")

@@ -23,6 +23,8 @@ arctree --version
 arcrepack --version
 ```
 
+From 0.1.9, both tools accept `-V` as a shortcut for `--version` in Python and PowerShell.
+
 The optional `tar-zst` extra lets you make backups without a separate
 archiver. Use `pipx install arctree` if you only need the native formats.
 

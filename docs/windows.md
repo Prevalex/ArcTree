@@ -58,16 +58,17 @@ The unsuffixed pipx commands are managed separately.
 
 ## Identify the running copy
 
-Since 0.1.5, `--version` works offline as a standalone option in both
-cmd.exe and PowerShell. Here are examples for three installations.
+Use `--version` (0.1.5+) or `-V` (0.1.9+) on its own in cmd.exe or PowerShell.
+Both work offline. Run the command with `-h` to find version and update flags
+under `options` in the top-level help.
 
 ~~~text
-> arctree --version
-ArcTree 0.1.7 (Python, pipx)
+> arctree -V
+ArcTree 0.1.9 (Python, pipx)
 > arcrepack-py --version
-ArcRePack 0.1.7 (Python, Windows ZIP)
-> arctree-ps --version
-ArcTree 0.1.7 (PowerShell, Windows ZIP)
+ArcRePack 0.1.9 (Python, Windows ZIP)
+> arctree-ps -V
+ArcTree 0.1.9 (PowerShell, Windows ZIP)
 ~~~
 
 PowerShell scripts run directly from the extracted ZIP identify themselves

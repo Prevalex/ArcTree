@@ -5,13 +5,16 @@ $usage = @'
 usage: ArcRePack.ps1 source result [-h] [--config FILE] [--fips] [--overwrite]
                      [--input-password-file FILE | --input-password [TEXT]]
                      [--password-file FILE | --password [TEXT] | --no-encryption]
-       ArcRePack.ps1 --version | --check-update | --update
+       ArcRePack.ps1 -V | --version | --check-update | --update
 
 Repack one ZIP, RAR or 7z volume family without changing the source or backup state.
 Put password options after paths. Explicit text is visible in process arguments.
-  --version                    show local version, implementation and installation method
-  --check-update               check GitHub Releases for this Windows PowerShell edition
-  --update                     install a newer version of this edition
+
+options:
+  -h, --help                   show this help message and exit
+  -V, --version                show version, implementation and installation method
+  --check-update               check GitHub Releases for updates (Windows only)
+  --update                     update this installation (Windows only)
   --config FILE                shared ArcTree JSON configuration
   --input-password-file FILE   UTF-8 passphrase for the source
   --input-password [TEXT]      source password (omit TEXT to prompt)
@@ -20,6 +23,8 @@ Put password options after paths. Explicit text is visible in process arguments.
   --no-encryption              explicitly remove input encryption
   --fips                       enable SecureZIP FIPS mode for encrypted ZIP output
   --overwrite                  replace an existing result after verification
+
+Use each version or update option on its own.
 '@
 
 function Stop-Usage([string]$Message) {
@@ -28,7 +33,7 @@ function Stop-Usage([string]$Message) {
     exit 2
 }
 
-if ($args.Count -eq 1 -and $args[0] -ceq '--version') {
+if ($args.Count -eq 1 -and $args[0] -cin '-V','--version') {
     . "$PSScriptRoot/modules/Version.ps1"
     Show-ArcTreeVersion 'ArcRePack'
     exit 0

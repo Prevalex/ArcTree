@@ -34,6 +34,7 @@ of Python. For portable use and optional precompilation, see the
 
 Use `arctree --version` or `arcrepack --version` (0.1.5+) to identify the
 local version, implementation and installation method without network access.
+From 0.1.9, `-V` is equivalent to `--version`. Run `arctree -h` for the top-level options.
 Starting with 0.1.4, run any of these standalone commands from cmd.exe
 or PowerShell for a pipx installation.
 

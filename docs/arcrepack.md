@@ -19,7 +19,8 @@ After [pipx installation](arctree.md#install-with-pipx), run `arcrepack`
 from any directory. For source runs use `python ArcRePack.py`.
 For the PowerShell installation use `arcrepack-ps`. The options match.
 
-`--version` identifies the running copy. On Windows, `arcrepack --check-update`
+`arcrepack --version` or `arcrepack -V` (0.1.9+) identifies the running copy.
+On Windows, `arcrepack --check-update`
 and `arcrepack --update` [check and update](windows.md#update-from-github-releases)
 ArcRePack and ArcTree together for that installation.
 

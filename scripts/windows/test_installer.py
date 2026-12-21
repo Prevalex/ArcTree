@@ -143,10 +143,16 @@ class WindowsInstallation(unittest.TestCase):
                              self.invoke("pwsh", "-NoProfile", "-File", portable, "--version").strip())
             for suffix, edition in (("py", "Python"), ("ps", "PowerShell")):
                 for tool in ("ArcTree", "ArcRePack"):
-                    result = self.invoke("cmd.exe", "/d", "/c", f"{tool.lower()}-{suffix}", "--version")
-                    self.assertEqual(f"{tool} {version} ({edition}, Windows ZIP)", result.strip())
+                    for flag in ("-V", "--version"):
+                        result = self.invoke("cmd.exe", "/d", "/c", f"{tool.lower()}-{suffix}", flag)
+                        self.assertEqual(f"{tool} {version} ({edition}, Windows ZIP)", result.strip())
                 for name in ("arctree", "arcrepack", "arctree-rename-slash"):
-                    self.assertIn("usage", self.invoke(f"{name}-{suffix}", "-h").lower())
+                    help_text = self.invoke(f"{name}-{suffix}", "-h")
+                    self.assertIn("usage", help_text.lower())
+                    if name in ("arctree", "arcrepack"):
+                        options = help_text.partition("\noptions:\n")[2]
+                        for flag in ("-V, --version", "--check-update", "--update"):
+                            self.assertRegex(options, rf"(?m)^  {flag}\s")
                 self.invoke(f"arcrepack-{suffix}", "--bad-option", expected=2)
                 self.invoke(f"arctree-{suffix}", "backup", "--export-config", f"{suffix} & 1.json")
                 self.assertTrue((self.cwd / f"{suffix} & 1.json").is_file())
