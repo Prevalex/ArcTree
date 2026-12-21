@@ -105,6 +105,13 @@ jobs:
       RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
       PIPX_DEFAULT_BACKEND: pip
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-distributions
+          path: dist/
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -115,15 +122,13 @@ jobs:
       - run: python -m pip install pipx
       - name: Bootstrap pipx shared pip from PyPI before selecting TestPyPI
         run: python -m pipx upgrade-shared --pip-args="--index-url https://pypi.org/simple/"
-      - name: Wait for the index and install the exact version
-        run: |
-          for attempt in 1 2 3 4 5; do
-            if python -m pipx install --index-url https://test.pypi.org/simple/ "arctree==${RELEASE_TAG#v}"; then
-              break
-            fi
-            if [ "$attempt" -eq 5 ]; then exit 1; fi
-            sleep 10
-          done
+      - name: Wait for the verified wheel and sdist in the TestPyPI Simple index
+        timeout-minutes: 13
+        run: python scripts/wait_for_testpypi.py "$RELEASE_TAG" dist
+      - name: Install the exact version from TestPyPI
+        env:
+          PIP_NO_CACHE_DIR: '1'
+        run: python -m pipx install --index-url https://test.pypi.org/simple/ "arctree==${RELEASE_TAG#v}"
       - name: Check all installed commands
         run: |
           "$PIPX_BIN_DIR/arctree" -h

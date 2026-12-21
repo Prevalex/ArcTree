@@ -1,13 +1,12 @@
 """Reuse an interrupted release only after proving its tag, CI and published TestPyPI files."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import urllib.request
 
-from check_release import distribution_versions, validate_release
+from check_release import distribution_hashes, distribution_versions, validate_release
 
 
 def validate_source_run(run: dict, jobs: list[dict], tag: str, commit: str) -> None:
@@ -43,8 +42,7 @@ def main() -> None:
     validate_source_run(run, jobs, args.tag, commit)
     with urllib.request.urlopen(f"https://test.pypi.org/pypi/arctree/{version}/json", timeout=30) as response:
         published = json.load(response)
-    expected = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                for pattern in ("*.whl", "*.tar.gz") for path in args.directory.glob(pattern)}
+    expected = distribution_hashes(args.directory)
     actual = {item["filename"]: item["digests"]["sha256"] for item in published["urls"]}
     if actual != expected or any(item["yanked"] for item in published["urls"]):
         raise ValueError("Artifacts must exactly match the unyanked TestPyPI release")

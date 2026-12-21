@@ -1,5 +1,6 @@
 """Reject release uploads unless both built distributions have exactly the Git tag version."""
 import argparse
+import hashlib
 from email import message_from_binary_file
 from pathlib import Path
 import tarfile
@@ -32,6 +33,12 @@ def distribution_versions(directory: Path) -> list[str]:
         with source.extractfile(metadata_name) as metadata:
             source_version = message_from_binary_file(metadata)["Version"]
     return [wheel_version, source_version]
+
+
+def distribution_hashes(directory: Path) -> dict[str, str]:
+    """Hash the verified wheel and sdist by their published filenames."""
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for pattern in ("*.whl", "*.tar.gz") for path in directory.glob(pattern)}
 
 
 def main() -> None:

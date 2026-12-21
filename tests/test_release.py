@@ -1,4 +1,5 @@
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -9,14 +10,58 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import HTTPError
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_release.py"
 validate_release = runpy.run_path(str(SCRIPT))["validate_release"]
 distribution_versions = runpy.run_path(str(SCRIPT))["distribution_versions"]
 with patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    import wait_for_testpypi as index
+
     validate_source_run = runpy.run_path(str(SCRIPT.with_name("resume_release.py")))["validate_source_run"]
+
+
+class TestPyPIIndexTests(unittest.TestCase):
+    wheel = {"filename": "arctree-1.0-py3-none-any.whl", "hashes": {"sha256": "abc"}}
+    source = {"filename": "arctree-1.0.tar.gz", "hashes": {"sha256": "def"}}
+    expected = {wheel["filename"]: "abc", source["filename"]: "def"}
+
+    def setUp(self):
+        self.fetch = self.enterContext(patch.object(index, "urlopen"))
+        self.clock = self.enterContext(patch.object(index, "time"))
+        self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.clock.monotonic.side_effect = lambda: sum(c.args[0] for c in self.clock.sleep.call_args_list)
+
+    def response(self, *files):
+        return io.BytesIO(json.dumps({"files": files}).encode())
+
+    def test_waits_through_temporary_failure_and_partial_index_until_both_files_match(self):
+        self.fetch.side_effect = [
+            HTTPError(index.INDEX, 503, "Unavailable", {}, None),
+            self.response({**self.wheel, "filename": "arctree-1.0rc1-py3-none-any.whl"}, self.source),
+            self.response(self.wheel, self.source),
+        ]
+        index.wait_for_index(self.expected)
+        self.assertEqual([call(15), call(15)], self.clock.sleep.call_args_list)
+
+    def test_timeout_reports_the_missing_file_and_limits_the_last_wait(self):
+        self.fetch.side_effect = [self.response(self.wheel), self.response(self.wheel)]
+        with self.assertRaisesRegex(TimeoutError, "17s: missing arctree-1[.]0[.]tar[.]gz"):
+            index.wait_for_index(self.expected, timeout=17)
+        self.assertEqual([call(15), call(2)], self.clock.sleep.call_args_list)
+
+    def test_conflicting_or_withdrawn_files_and_forbidden_access_fail_immediately(self):
+        for response, error in (
+            (self.response({**self.wheel, "hashes": {"sha256": "other"}}), ValueError),
+            (self.response({**self.source, "yanked": ""}), ValueError),
+            (HTTPError(index.INDEX, 403, "Forbidden", {}, None), HTTPError),
+        ):
+            with self.subTest(response=response), self.assertRaises(error):
+                self.fetch.side_effect = [response]
+                index.wait_for_index(self.expected)
+        self.clock.sleep.assert_not_called()
 
 
 class ReleaseResumeTests(unittest.TestCase):
