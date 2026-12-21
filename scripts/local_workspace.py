@@ -68,20 +68,25 @@ def _raise(error):
     raise error
 
 
-def _save_logs(work, destination):
-    if destination.exists() or destination.is_symlink():
-        destination = destination.with_name(destination.name + "-retry-" + secrets.token_hex(6))
+def _log_files(work):
     for parent, dirs, files in work.walk(on_error=_raise):
         dirs[:] = [d for d in dirs if d != ".git" and not (parent / d).is_junction()]
         for name in files:
             item = parent / name
             if item.suffix.lower() == ".log" and not item.is_symlink() and stat.S_ISREG(item.stat().st_mode):
-                target = destination / item.relative_to(work)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(item, target)
+                yield item
 
 
-def _finish(record, lock, *, failed):
+def _save_logs(work, destination):
+    if destination.exists() or destination.is_symlink():
+        destination = destination.with_name(destination.name + "-retry-" + secrets.token_hex(6))
+    for item in _log_files(work):
+        target = destination / item.relative_to(work)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(item, target)
+
+
+def _finish(record, lock, *, failed, dry_run=False):
     container = _container(record)
     owner = container / ".owner"
     work = container / "work"
@@ -90,11 +95,14 @@ def _finish(record, lock, *, failed):
     if (len(token) != 32 or any(p.is_symlink() or p.is_junction() for p in (container, owner, work))
             or not owner.is_file() or owner.stat().st_size != len(token) or owner.read_bytes() != token):
         raise ValueError(f"Unverified workspace: {container}")
-    try:
-        work.lstat()
-    except FileNotFoundError:
-        pass  # A previous cleanup may have removed the tree before the driver stopped.
-    else:
+    entries = {entry.name for entry in container.iterdir()}
+    if entries - {".owner", "work"} or ("work" in entries and not work.is_dir()):
+        raise ValueError(f"Unexpected workspace contents: {container}")
+    if dry_run:
+        count = sum(1 for _ in _log_files(work)) if "work" in entries else 0
+        print(f"[DRY RUN] Would preserve {count} log(s) in {record.parent} and remove {container} and {record.name}")
+        return
+    if "work" in entries:
         if failed:
             _save_logs(work, record.with_suffix(""))
         shutil.rmtree(work, onexc=_retry_readonly)
@@ -102,21 +110,44 @@ def _finish(record, lock, *, failed):
     container.rmdir()
 
 
-def recover(results: Path) -> None:
-    """Recover only paired workspaces registered by this checkout. Retry failed copies later."""
-    for record in results.glob("check-*.pending"):
+def recover(results: Path, *, dry_run=False, report=False) -> int:
+    """Return 1 for unsafe or incomplete recoveries. An active check is a normal skip."""
+    try:
+        if results.is_symlink() or results.is_junction():
+            raise ValueError(f"Expected a local results directory: {results}")
+        records = sorted(results.iterdir())
+    except FileNotFoundError:
+        records = []
+    except (OSError, ValueError) as error:
+        print(f"Cannot inspect {results}: {error}", file=sys.stderr)
+        return 1
+    ready = active = errors = 0
+    for record in records:
         if not re.fullmatch(r"check-[0-9a-f]{24}\.pending", record.name):
             continue
-        if record.is_symlink() or not record.is_file():
-            continue
+        claimed = False
         try:
+            if record.is_symlink() or not record.is_file():
+                raise ValueError("Expected a regular record file")
             with _claim(record) as lock:
-                _finish(record, lock, failed=True)
-            record.unlink()
-            print(f"Recovered interrupted check: {record.stem}")
+                claimed = True
+                _finish(record, lock, failed=True, dry_run=dry_run)
+            if not dry_run:
+                record.unlink()
+                print(f"Recovered interrupted check: {record.stem}")
+            ready += 1
         except (OSError, ValueError) as error:
-            if not isinstance(error, BlockingIOError) and getattr(error, "winerror", None) != 32:
+            if not claimed and (isinstance(error, BlockingIOError) or getattr(error, "winerror", None) == 32):
+                active += 1
+                if report:
+                    print(f"[ACTIVE] Skipped {record.stem}")
+            else:
+                errors += 1
                 print(f"Skipped {record.name}: {error}", file=sys.stderr)
+    if report:
+        action = "Would recover" if dry_run else "Recovered"
+        print(f"{action}: {ready}, active: {active}, errors: {errors}")
+    return int(bool(errors))
 
 
 @contextmanager

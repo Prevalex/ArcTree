@@ -31,7 +31,7 @@ class LocalChecksTests(unittest.TestCase):
         (self.repo / "new").touch()
         (self.repo / "build").mkdir()
         (self.repo / "build" / "existing").write_text("untouched")
-        self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.stdout = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
         self.enterContext(patch("sys.stderr", new_callable=io.StringIO))
 
     def exercise(self, code):
@@ -101,6 +101,37 @@ with open(sys.argv[2], 'x', encoding='utf-8') as log, workspace(log) as (work, l
         self.assertEqual("last diagnostic", saved.read_text())
         self.assertEqual("measurements", (self.results / "profiles/before.csv").read_text())
 
+    def cleanup_cli(self, *options):
+        with patch.object(check_local, "ROOT", self.repo), patch.object(
+            sys, "argv", ["check_local.py", "cleanup", *options]
+        ), patch.object(check_local, "run_checks", side_effect=AssertionError("Unexpected check")):
+            return check_local.main()
+
+    def test_cleanup_preview_is_read_only_and_cleanup_saves_logs_once(self):
+        self.assertEqual(0, self.cleanup_cli("--dry-run"))
+        self.assertEqual(0, self.cleanup_cli())
+        self.assertFalse(self.results.exists())
+        self.results.mkdir()
+        record = self.results / ("check-" + "c" * 24 + ".pending")
+        container = local_workspace._container(record)
+        work = container / "work"
+        work.mkdir(parents=True)
+        record.write_bytes(b"x" * 32)
+        (container / ".owner").write_bytes(record.read_bytes())
+        (work / "error.log").write_text("interrupted")
+        (work / "scratch").touch()
+        self.assertEqual(0, self.cleanup_cli("--dry-run"))
+        self.assertIn(str(container), self.stdout.getvalue())
+        self.assertIn("Would preserve 1", self.stdout.getvalue())
+        self.assertEqual([record], list(self.results.iterdir()))
+        self.assertTrue((work / "scratch").exists())
+        self.assertEqual(0, self.cleanup_cli())
+        self.assertFalse(container.exists())
+        self.assertFalse(record.exists())
+        self.assertEqual(0, self.cleanup_cli())
+        saved, = self.results.rglob("*.log")
+        self.assertEqual("interrupted", saved.read_text())
+
     def test_live_child_protects_workspace_even_after_driver_closes_its_handle(self):
         self.results.mkdir()
         record = self.results / ("check-" + "b" * 24 + ".pending")
@@ -117,16 +148,33 @@ with open(sys.argv[2], 'x', encoding='utf-8') as log, workspace(log) as (work, l
                                          stdin=subprocess.PIPE, **options)
         with child:
             try:
-                local_workspace.recover(self.results)
+                self.assertEqual(0, self.cleanup_cli("--dry-run"))
+                self.assertEqual(0, self.cleanup_cli())
+                self.assertIn("[ACTIVE]", self.stdout.getvalue())
                 self.assertTrue((container / "work").is_dir())
             finally:
                 child.stdin.close()
         (container / ".owner").write_bytes(b"foreign")
-        local_workspace.recover(self.results)
+        self.assertEqual(1, self.cleanup_cli("--dry-run"))
+        self.assertEqual(1, self.cleanup_cli())
         self.assertTrue((container / "work").is_dir())
         (container / ".owner").write_bytes(token)
         local_workspace.recover(self.results)
         self.assertFalse(container.exists())
+
+    def test_cleanup_refuses_unexpected_files_before_removing_work(self):
+        self.results.mkdir()
+        record = self.results / ("check-" + "d" * 24 + ".pending")
+        container = local_workspace._container(record)
+        (container / "work").mkdir(parents=True)
+        record.write_bytes(b"z" * 32)
+        (container / ".owner").write_bytes(record.read_bytes())
+        (container / "notes.txt").write_text("keep me")
+        self.assertEqual(1, self.cleanup_cli("--dry-run"))
+        self.assertEqual(1, self.cleanup_cli())
+        self.assertTrue(record.exists())
+        self.assertTrue((container / "work").exists())
+        self.assertEqual("keep me", (container / "notes.txt").read_text())
 
     def test_normal_build_does_not_enable_pipx_or_installer_checks_from_environment(self):
         inherited = dict(os.environ, ARCTREE_TEST_INSTALL="1", ARCTREE_TEST_DIST="1", ARCTREE_TEST_PIPX_UPDATE="1")

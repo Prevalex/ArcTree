@@ -8,6 +8,9 @@ import subprocess
 import sys
 import traceback
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True  # Even a preview should leave the checkout untouched.
+
 from local_workspace import inherit_lock, recover, workspace
 
 
@@ -115,12 +118,23 @@ def run_checks(source: Path, mode: str, command=()) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", default="test", choices=("test", "compat", "package", "pipx", "windows", "run"))
-    parser.add_argument("command", nargs=argparse.REMAINDER, help="Command and arguments for run")
+    modes = parser.add_subparsers(dest="mode")
+    for mode in ("test", "compat", "package", "pipx", "windows"):
+        modes.add_parser(mode)
+    run = modes.add_parser("run", help="Run a custom command in a temporary checkout")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    cleanup = modes.add_parser("cleanup", help="Recover interrupted checks without building or testing",
+                               allow_abbrev=False)
+    cleanup.add_argument("--dry-run", action="store_true", help="Preview recovery without changing files")
     args = parser.parse_args()
-    if (args.mode == "run") != bool(args.command):
-        parser.error("Only run takes a command, e.g. run python -m unittest discover -s tests")
-    return run_checks(ROOT, args.mode, args.command)
+    if args.mode == "cleanup":
+        return recover(ROOT / ".local-checks", dry_run=args.dry_run, report=True)
+    if args.mode == "run":
+        command = args.command[1:] if args.command[:1] == ["--"] else args.command
+        if not command:
+            run.error("Specify a command to run")
+        return run_checks(ROOT, args.mode, command)
+    return run_checks(ROOT, args.mode or "test")
 
 
 if __name__ == "__main__":

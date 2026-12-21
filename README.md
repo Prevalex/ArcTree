@@ -94,6 +94,7 @@ keeps its password unless you request a new one or specify `--no-encryption`.
 - [ArcRePack user guide](https://github.com/Prevalex/ArcTree/blob/main/docs/arcrepack.md) covers conversions, volumes and metadata limits.
 - [PowerShell guide](https://github.com/Prevalex/ArcTree/blob/main/ArcTree-PS/README.md) covers standalone use, interoperability and optional compilation.
 - [Windows guide](https://github.com/Prevalex/ArcTree/blob/main/docs/windows.md) covers side-by-side installation and updates from GitHub Releases.
+- The [development backlog](https://github.com/Prevalex/ArcTree/blob/main/TODO.md) lists proposed improvements to local checks, benchmarks and releases.
 - [Документация на русском языке](https://github.com/Prevalex/ArcTree/tree/143f05ef82e5829aa07d77012af4bc30a9581fa6#readme) — снимок руководств для версии 0.1.7.
 
 For command syntax, run `arctree backup -h`, `arctree status -h`,
