@@ -55,24 +55,34 @@ API-токены и secrets для обоих индексов не нужны: 
 В job сборки отдельно проверяются настоящий стабильный тег, prerelease и
 отказ публикации dirty-сборки во временном Git-репозитории.
 
-Локальная проверка сборки и pipx в PowerShell:
+### Локальные проверки с автоматической очисткой
+
+Запускайте [check_local.py](../scripts/check_local.py) из корня Git-репозитория.
+Он создаёт временную копию с тегами, текущими правками и новыми файлами,
+которые не игнорируются Git. Рабочие установки и старые сборки не удаляются.
 
 ```powershell
-python -m pip install build twine pipx
-python -m build --outdir dist-check
-python -m twine check --strict dist-check/*
-$env:ARCTREE_TEST_BUILD = '1'
-python -m unittest discover -s tests -p test_release.py -v
-Remove-Item Env:ARCTREE_TEST_BUILD
-$env:ARCTREE_DIST_DIR = (Resolve-Path dist-check).Path
-$env:ARCTREE_TEST_DIST = '1'
-python -m unittest discover -s tests -p test_distribution.py -v
-Remove-Item Env:ARCTREE_TEST_DIST, Env:ARCTREE_DIST_DIR
+python scripts/check_local.py test     # Python и модули PowerShell 7.6
+python scripts/check_local.py compat   # совместимость обеих реализаций
+python scripts/check_local.py package  # сборка и проверка метаданных, нужны build и twine
 ```
 
-Используйте пустой выходной каталог: тест требует ровно один wheel и один
-sdist. `dist/` и `dist-check/` исключены из Git. pipx-тест использует временные
-каталоги и не меняет пользовательскую установку или `PATH`.
+Режим `pipx` дополнительно к `package` проверяет установку wheel и sdist через
+pipx. Режим `windows` собирает и тестирует установщик. Оба запускают временные
+исполняемые файлы, включая проверку обновлений. Их можно оставить для CI.
+Для получения постоянного ZIP см. [руководство по сборке](windows.md).
+
+После успеха и при обычной ошибке временная копия и её сборки удаляются.
+При ошибке в `.local-checks/check-*.log` остаются вывод команд, ошибки и
+путь рабочей папки. Сохранившиеся к моменту сбоя файлы `*.log` копируются
+рядом в одноимённый каталог. При принудительной остановке процесса или выключении ПК
+папка может остаться. Другие запуски её не удаляют.
+
+Для разовой проверки используйте `python scripts/check_local.py run python my_script.py`.
+Команда работает во временной копии. Скрипт профилирования должен писать
+итоговые отчёты в каталог из переменной окружения `ARCTREE_PROFILE_DIR`
+(`.local-checks/profiles/` исходного репозитория). Используйте уникальные имена.
+Папка сохраняется независимо от результата. Не выводите секреты в консоль.
 
 ## Выпуск
 

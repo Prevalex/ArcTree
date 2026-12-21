@@ -155,6 +155,10 @@ such as `D:\Tools\ArcTree\PowerShell\bin\arctree-ps.exe`.
 
 ## Build the Windows ZIP from Git
 
+For a disposable build and installer test, run `python scripts/check_local.py windows`.
+This runs temporary launchers and removes the test ZIP afterwards. Failed runs
+keep their console output in `.local-checks/`.
+
 From a Git checkout with Python and `build` installed, choose a new output filename.
 
 ```powershell

@@ -6,3 +6,4 @@ build/
 dist/
 dist-check/
 /ArcTree-PS/bin/
+/.local-checks/

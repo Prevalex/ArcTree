@@ -155,6 +155,11 @@ volumes and metadata limits. Replace `arcrepack` with
 
 ## Tests
 
+From a Git checkout, `python scripts/check_local.py test` runs the Python and
+PowerShell module tests in a temporary copy. Use `python scripts/check_local.py compat`
+for the cross-implementation suites. Failed runs keep their console output in
+`.local-checks/`. To run individual checks directly, use the commands below.
+
 ```powershell
 pwsh -NoProfile -File .\ArcTree-PS\tests\Run-Tests.ps1
 python -B .\ArcTree-PS\tests\test_backup.py -v
