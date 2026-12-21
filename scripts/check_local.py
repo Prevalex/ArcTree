@@ -2,11 +2,13 @@
 import argparse
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 import traceback
+
+from local_workspace import inherit_lock, recover, workspace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,22 +57,12 @@ def copy_checkout(source: Path, checkout: Path, log) -> None:
             shutil.copy2(original, target, follow_symlinks=False)
 
 
-def preserve_logs(work: Path, destination: Path) -> None:
-    """Save remaining diagnostic files without following links into unrelated directories."""
-    for parent, dirs, files in work.walk():
-        dirs[:] = [d for d in dirs if d != ".git" and not (parent / d).is_junction()]
-        for name in files:
-            item = parent / name
-            if item.suffix.lower() == ".log" and not item.is_symlink() and item.is_file():
-                target = destination / item.relative_to(work)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(item, target)
-
-
-def run_step(args, checkout, env, log):
+def run_step(args, checkout, env, log, lock):
     # Avoid logging command arguments, which may contain credentials.
-    with subprocess.Popen(args, cwd=checkout, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace") as child:
+    with inherit_lock(lock) as options:
+        child = subprocess.Popen(args, cwd=checkout, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", **options)
+    with child:
         for line in child.stdout:
             log.write(line)
             print(line, end="")
@@ -78,19 +70,20 @@ def run_step(args, checkout, env, log):
 
 
 def run_checks(source: Path, mode: str, command=()) -> int:
-    """Delete only this run's scratch directory. Keep the transcript unless all steps and cleanup succeed."""
+    """Recover abandoned runs before starting. Keep the transcript on failure."""
     results = source / ".local-checks"
     results.mkdir(exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", buffering=1, dir=results, prefix="check-",
-                                     suffix=".log", delete=False) as log:
-        path = Path(log.name)
+    if results.is_symlink() or results.is_junction():
+        raise ValueError(f"Expected a local results directory: {results}")
+    recover(results)
+    path = results / f"check-{secrets.token_hex(12)}.log"
+    with path.open("x", encoding="utf-8", buffering=1) as log:
         try:
-            with tempfile.TemporaryDirectory(prefix="arctree-check-") as work:
-                print(f"Workspace: {work}", file=log)
-                checkout = Path(work) / "repo"
+            with workspace(log) as (work, lock):
+                checkout = work / "repo"
                 copy_checkout(source, checkout, log)
                 profiles = results / "profiles"
-                env = dict(os.environ, TEMP=work, TMP=work, TMPDIR=work, PYTHONUTF8="1",
+                env = dict(os.environ, TEMP=str(work), TMP=str(work), TMPDIR=str(work), PYTHONUTF8="1",
                            PYTHONDONTWRITEBYTECODE="1",
                            ARCTREE_DIST_DIR=str(checkout / "dist"), ARCTREE_PROFILE_DIR=str(profiles))
                 if mode in ("test", "run"):
@@ -105,16 +98,13 @@ def run_checks(source: Path, mode: str, command=()) -> int:
                 for label, args, extra in steps(mode, command):
                     print(f"== {label} ==", flush=True)
                     print(f"== {label} ==", file=log, flush=True)
-                    try:
-                        code = run_step(args, checkout, env | extra, log)
-                    except BaseException:
-                        preserve_logs(Path(work), path.with_suffix(""))
-                        raise
+                    code = run_step(args, checkout, env | extra, log, lock)
                     if code:
                         print(f"{label} exited with {code}", file=log)
-                        preserve_logs(Path(work), path.with_suffix(""))
-                        print(f"Check failed. Log: {path}", file=sys.stderr)
-                        return code
+                        raise SystemExit(code)
+        except SystemExit as error:
+            print(f"Check failed. Log: {path}", file=sys.stderr)
+            return error.code
         except BaseException:
             traceback.print_exc(file=log)
             print(f"Check interrupted. Log: {path}", file=sys.stderr)

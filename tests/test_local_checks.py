@@ -10,11 +10,13 @@ from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "scripts"), *sys.path]):
     import check_local
+    import local_workspace
 
 
 class LocalChecksTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(tempfile, "tempdir", str(root)))
         self.repo = root / "source"
         self.repo.mkdir()
         self.results = self.repo / ".local-checks"
@@ -68,12 +70,70 @@ sys.exit(int(sys.argv[1]))
         self.assertIn("diagnostic", log.read_text(encoding="utf-8"))
         self.assertEqual("details", (log.with_suffix("") / "repo/build/diagnostic.Log").read_text())
 
+    def test_next_check_recovers_after_abrupt_exit_without_losing_profiles_or_logs(self):
+        self.results.mkdir()
+        log = self.results / ("check-" + "a" * 24 + ".log")
+        script = """
+import os, sys, tempfile
+from pathlib import Path
+from local_workspace import workspace
+tempfile.tempdir = sys.argv[1]
+with open(sys.argv[2], 'x', encoding='utf-8') as log, workspace(log) as (work, lock):
+    (work / 'error.LOG').write_text('last diagnostic')
+    profiles = Path(log.name).parent / 'profiles'
+    profiles.mkdir()
+    (profiles / 'before.csv').write_text('measurements')
+    os._exit(17)
+"""
+        run = subprocess.run([sys.executable, "-B", "-c", script, self.repo.parent, log],
+                             cwd=Path(check_local.__file__).parent, timeout=20)
+        self.assertEqual(17, run.returncode)
+        record = log.with_suffix(".pending")
+        container = local_workspace._container(record)
+        with patch.object(local_workspace.shutil, "copyfile", side_effect=PermissionError("busy")):
+            local_workspace.recover(self.results)
+        self.assertTrue((container / "work/error.LOG").is_file())
+        self.exercise(0)
+        self.assertFalse(container.exists())
+        self.assertFalse(record.exists())
+        self.assertIn("Workspace:", log.read_text(encoding="utf-8"))
+        saved, = self.results.rglob("error.LOG")
+        self.assertEqual("last diagnostic", saved.read_text())
+        self.assertEqual("measurements", (self.results / "profiles/before.csv").read_text())
+
+    def test_live_child_protects_workspace_even_after_driver_closes_its_handle(self):
+        self.results.mkdir()
+        record = self.results / ("check-" + "b" * 24 + ".pending")
+        container = local_workspace._container(record)
+        container.mkdir()
+        (container / "work").mkdir()
+        token = b"t" * 32
+        (container / ".owner").write_bytes(token)
+        with local_workspace._claim(record, new=True) as lock:
+            lock.write(token)
+            lock.flush()
+            with local_workspace.inherit_lock(lock) as options:
+                child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                         stdin=subprocess.PIPE, **options)
+        with child:
+            try:
+                local_workspace.recover(self.results)
+                self.assertTrue((container / "work").is_dir())
+            finally:
+                child.stdin.close()
+        (container / ".owner").write_bytes(b"foreign")
+        local_workspace.recover(self.results)
+        self.assertTrue((container / "work").is_dir())
+        (container / ".owner").write_bytes(token)
+        local_workspace.recover(self.results)
+        self.assertFalse(container.exists())
+
     def test_normal_build_does_not_enable_pipx_or_installer_checks_from_environment(self):
         inherited = dict(os.environ, ARCTREE_TEST_INSTALL="1", ARCTREE_TEST_DIST="1", ARCTREE_TEST_PIPX_UPDATE="1")
         with patch.object(os, "environ", inherited), patch.object(check_local, "run_step", return_value=0) as step:
             self.assertEqual(0, check_local.run_checks(self.repo, "package"))
         self.assertTrue(step.called)
-        for args, _, env, _ in (c.args for c in step.call_args_list):
+        for args, _, env, _, _ in (c.args for c in step.call_args_list):
             self.assertNotIn("test_distribution.py", args)
             self.assertNotIn("scripts/windows/test_installer.py", args)
             for flag in ("ARCTREE_TEST_INSTALL", "ARCTREE_TEST_DIST", "ARCTREE_TEST_PIPX_UPDATE"):
